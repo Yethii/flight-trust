@@ -29,10 +29,12 @@
 # 3. **A split by vehicle.** No test vehicle appears in training. The paper does not say how it split its data.
 # 4. **Uncertainty** on every comparison, resampled over whole vehicles.
 #
-# **How to run:** Runtime → Change runtime type → GPU, then Runtime → Run all, and allow access to Google Drive.
+# **How to run:** Runtime → Change runtime type → GPU, then Runtime → Run all. When Google Drive asks for access, tick
+# **every** box: Colab needs all of them. If Drive does not work, results are downloaded to your computer instead.
 # The notebook first checks itself on a tiny example and measures how many trainings fit side by side on your GPU.
 # When it prints **READY FOR THE NIGHT**, you can leave it. Keep the tab open and the computer awake. If Colab
-# disconnects, choose Run all again: it continues from its last save. When the list is done, it shuts the machine down.
+# disconnects, choose Run all again: it continues from the copy in Drive. Without Drive, first upload the downloaded
+# `open_skyjepa_backup` files to Colab's Files panel. When the list is done, the notebook shuts the machine down.
 
 # %% [markdown]
 # ## Choices the paper does not settle
@@ -54,7 +56,7 @@
 
 # %%
 # Part 1 of 9: settings
-import json, math, os, shutil, subprocess, sys, time
+import base64, io, json, math, os, shutil, subprocess, sys, time, zipfile
 import torch, torch.nn as nn, torch.nn.functional as F
 
 G = 9.81
@@ -485,14 +487,15 @@ def save_file(obj, path):
 
 def train(params, loss_fn, data, steps, batch, lr_of, seed, name, ckpt=None, save_every=300, log=print):
     """Adam on random windows of the training flights. Raises if the loss stops being finite.
-    With a ckpt path, saves every save_every seconds and at the end, and continues from that file if it exists."""
+    With a ckpt path, saves to ckpt.part every save_every seconds and to ckpt at the end, and continues from either."""
     params = [p for p in params if p.requires_grad]
     device, ids = data["X"].device, data["split"]["train"].to(data["X"].device)
     opt = torch.optim.Adam(params, lr=1e-3, weight_decay=1e-5)
     gen = torch.Generator(device).manual_seed(1000 + seed)
     start, curve, total, every = 0, [], torch.zeros((), device=device), max(1, steps // 10)
-    if ckpt and os.path.exists(ckpt):
-        old = torch.load(ckpt, map_location="cpu", weights_only=True)
+    saved = [f for f in (ckpt, f"{ckpt}.part") if ckpt and os.path.exists(f)]
+    if saved:
+        old = torch.load(saved[0], map_location="cpu", weights_only=True)
         with torch.no_grad():
             for p, v in zip(params, old["params"], strict=True):
                 p.copy_(v)
@@ -525,7 +528,9 @@ def train(params, loss_fn, data, steps, batch, lr_of, seed, name, ckpt=None, sav
             state = dict(done=done, params=[p.detach().cpu() for p in params], curve=curve)
             if done < steps:
                 state.update(opt=opt.state_dict(), gen=gen.get_state(), total=total.cpu())
-            save_file(state, ckpt)
+            save_file(state, ckpt if done == steps else f"{ckpt}.part")
+            if done == steps and os.path.exists(f"{ckpt}.part"):
+                os.remove(f"{ckpt}.part")
             last = time.time()
     return curve
 
@@ -871,6 +876,12 @@ def numbers(results):
             for n, (p, r) in results.items()}
 
 
+def window_errors(results, dom):
+    """The error of every single rollout at the marks, (position and rotation, windows, marks), in half precision to keep files small."""
+    steps = [round(s / DT) - 1 for s in MARKS]
+    return {"vehicle": dom, **{n: torch.stack([p[:, steps], r[:, steps]]).half() for n, (p, r) in results.items()}}
+
+
 def run_one(variant, seed, data, cfg, split, physics, out, log):
     """Train and test one entry of the list, or skip it if its result file exists. physics: (results, vehicles) of the untrained methods."""
     folder = f"{out}/{variant.replace(' ', '_')}_s{seed}"
@@ -884,8 +895,7 @@ def run_one(variant, seed, data, cfg, split, physics, out, log):
     learned, dom = evaluate(models, data, split, cfg["eval_starts"], physics=False)
     results = {**learned, **physics[0]}
     assert torch.equal(dom, physics[1])
-    steps = [round(s / DT) - 1 for s in MARKS]
-    save_file({"vehicle": dom, **{n: torch.stack([p[:, steps], r[:, steps]]) for n, (p, r) in results.items()}}, f"{folder}/window_errors.pt")
+    save_file(window_errors(learned, dom), f"{folder}/window_errors.pt")
     title = f"{variant}, seed {seed}, {split} vehicles"
     log(f"{title}\n{table(results, dom, MARKS)}\n\n{comparisons(results, dom)}")
     import matplotlib.pyplot as plt
@@ -927,7 +937,7 @@ def summary(out):
     return "\n".join(rows)
 
 
-def prepare(cfg, split, path, device, log=print):
+def prepare(cfg, split, path, device, log=print, out=None):
     """Make the flights, test the untrained methods, and save both to a local file that every training process reads."""
     t0 = time.time()
     data = make_data(cfg["domains"], cfg["flights_per_domain"], device=device)
@@ -936,6 +946,8 @@ def prepare(cfg, split, path, device, log=print):
         + f"; median speed {v[tr].median():.2f} m/s, median tracking error {data['miss'][tr].median():.2f} m")
     physics = evaluate({}, data, split, cfg["eval_starts"])
     log("physics with no training\n" + table(*physics, MARKS))
+    if out:
+        save_file(window_errors(*physics), f"{out}/physics_errors.pt")
     save_file(dict(data={k: v.cpu() if torch.is_tensor(v) else v for k, v in data.items()}, physics=physics), path)
 
 
@@ -970,7 +982,7 @@ def worker(job):
     """What one separate process does."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if job["do"] == "prepare":
-        prepare(job["cfg"], job["split"], job["prepared"], device, make_log(job["out"]))
+        prepare(job["cfg"], job["split"], job["prepared"], device, make_log(job["out"]), job["out"])
         return
     torch.set_num_threads(1)
     if job["do"] == "speed":
@@ -1072,7 +1084,119 @@ def choose_parallel(code, prepared, cfg, work, log=print, seconds=12):
     return best[1], best[2]
 
 
-def run_parallel(queue, cfg, split, out, code, prepared, work, n, env=None, attempts=3, every=600, stuck=2700, log=None):
+class Backup:
+    """Copies results off this machine as they appear: to a Google Drive folder, or as zip files to the user's computer.
+    send(name, data) must return "sent". A problem here is logged and tried again; it never stops the training."""
+    def __init__(self, out, drive_dir=None, send=None, log=print):
+        self.out, self.drive_dir, self.send, self.log = out, drive_dir, send, log
+        self.copied, self.last, self.misses = {}, 0.0, 0
+
+    def changed(self):
+        """{path inside out: version} of files that are new or different since the last copy."""
+        found = {}
+        for root, _, names in os.walk(self.out):
+            for name in names:
+                path = os.path.join(root, name)
+                if name.endswith(".tmp") or (name.endswith(".part") and not self.drive_dir):       # zips hold finished stages only
+                    continue
+                try:
+                    version = (os.stat(path).st_mtime_ns, os.stat(path).st_size)
+                except FileNotFoundError:                                                          # renamed a moment ago
+                    continue
+                rel = os.path.relpath(path, self.out).replace(os.sep, "/")
+                if self.copied.get(rel) != version:
+                    found[rel] = version
+        return found
+
+    def to_drive(self):
+        for rel, version in self.changed().items():
+            target = f"{self.drive_dir}/{rel}"
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(f"{self.out}/{rel}", target + ".tmp")
+            os.replace(target + ".tmp", target)
+            self.copied[rel] = version
+
+    def to_computer(self, limit=2_000_000):
+        files, part = list(self.changed().items()), 0
+        while files:
+            box, inside = io.BytesIO(), {}
+            with zipfile.ZipFile(box, "w", zipfile.ZIP_DEFLATED) as z:
+                while files and (not inside or box.tell() + os.path.getsize(f"{self.out}/{files[0][0]}") < limit):
+                    rel, version = files.pop(0)
+                    z.write(f"{self.out}/{rel}", f"{os.path.basename(self.out)}/{rel}")
+                    inside[rel] = version
+            part += 1
+            name = f"open_skyjepa_backup_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{part}.zip"
+            if self.send(name, box.getvalue()) != "sent":
+                raise RuntimeError("the browser did not answer; is the tab open?")
+            self.copied.update(inside)
+
+    def save(self, now=False):
+        """Copy what is new, at most every 5 minutes to Drive or every 30 to a computer, unless now=True. Returns True if all is safe."""
+        if not now and time.time() - self.last < (300 if self.drive_dir else 1800):
+            return True
+        self.last = time.time()
+        try:
+            if self.drive_dir:
+                self.to_drive()
+            elif self.send:
+                self.to_computer()
+            self.misses = 0
+            return True
+        except Exception as err:
+            self.misses += 1
+            self.log(f"backup failed, will try again: {type(err).__name__}: {err}")
+            if self.drive_dir and self.send and (now or self.misses >= 3):
+                self.log("Google Drive has stopped working. Sending results to your computer instead.")
+                self.drive_dir, self.copied, self.misses = None, {}, 0
+                return self.save(now=True)
+            return False
+
+
+def restore(out, drive_dir=None, uploads=None):
+    """Bring back files that this machine lacks, from Drive or from uploaded backup zips. Returns how many."""
+    have = {os.path.relpath(os.path.join(r, n), out).replace(os.sep, "/") for r, _, names in os.walk(out) for n in names}
+    back = set()
+
+    def put(rel, data):
+        if rel in have or rel.endswith(".tmp") or ".." in rel.split("/"):
+            return
+        os.makedirs(os.path.dirname(f"{out}/{rel}"), exist_ok=True)
+        with open(f"{out}/{rel}", "wb") as fh:
+            fh.write(data)
+        back.add(rel)
+    for root, _, names in os.walk(drive_dir) if drive_dir else ():
+        for name in names:
+            path = os.path.join(root, name)
+            with open(path, "rb") as fh:
+                put(os.path.relpath(path, drive_dir).replace(os.sep, "/"), fh.read())
+    for name in sorted(os.listdir(uploads)) if uploads else ():                                    # oldest first, so the newest copy wins
+        if name.startswith("open_skyjepa_backup") and name.endswith(".zip"):
+            with zipfile.ZipFile(f"{uploads}/{name}") as z:
+                for item in z.namelist():
+                    if item.startswith(os.path.basename(out) + "/"):
+                        put(item.split("/", 1)[1], z.read(item))
+    return len(back)
+
+
+def send_to_browser(name, data):
+    """Save data as a file on the computer whose browser shows this notebook. Returns "sent" once the browser has it.
+    google.colab.files.download cannot do this: it waits until the running cell has ended."""
+    from google.colab import output
+    return output.eval_js("""(() => {
+        const text = atob(%s), bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([bytes], {type: "application/zip"}));
+        a.download = %s;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return "sent";
+    })()""" % (json.dumps(base64.b64encode(data).decode()), json.dumps(name)), timeout_sec=60)
+
+
+def run_parallel(queue, cfg, split, out, code, prepared, work, n, env=None, attempts=3, every=600, stuck=2700, log=None, backup=None):
     """Work through the list with n processes. A failed or silent entry is started again, and continues from its last save."""
     log = log or make_log(out)
     waiting, running, failed, shown = [(v, s, 1) for v, s in queue], {}, [], time.time()
@@ -1084,6 +1208,8 @@ def run_parallel(queue, cfg, split, out, code, prepared, work, n, env=None, atte
                 p = launch(code, dict(do="run", variant=v, seed=s, cfg=cfg, split=split, out=out, prepared=prepared), path, env)
                 running[p] = (v, s, k, path)
             time.sleep(1)
+            if backup:
+                backup.save()
             for p, (v, s, k, path) in list(running.items()):
                 if p.poll() is None and time.time() - os.path.getmtime(path) > stuck:
                     log(f"{v}, seed {s}: silent for {stuck / 60:.0f} minutes, stopping it")
@@ -1124,14 +1250,30 @@ if RUN == "full" and not shutil.which("nvidia-smi"):
 if shutil.which("nvidia-smi"):
     print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip())
 print(os.cpu_count(), "CPU cores; PyTorch", torch.__version__)
-base, WORK = os.path.abspath("."), os.path.abspath("work")
-if SAVE_TO_DRIVE:
-    from google.colab import drive
-    drive.mount("/content/drive")
-    base = "/content/drive/MyDrive"
-OUT = f"{base}/open_skyjepa/{RUN}_v2"
+OUT, WORK, DRIVE = os.path.abspath(f"open_skyjepa/{RUN}_v2"), os.path.abspath("work"), None       # results stay on this machine; a backup copies them
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(WORK, exist_ok=True)
+IN_COLAB = "google.colab" in sys.modules
+if SAVE_TO_DRIVE and IN_COLAB:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")
+        DRIVE = f"/content/drive/MyDrive/open_skyjepa/{RUN}_v2"
+        os.makedirs(DRIVE, exist_ok=True)
+        with open(f"{DRIVE}/write_test.txt", "w") as fh:
+            fh.write("ok")
+        print("Results will be copied to Google Drive:", DRIVE)
+    except Exception as err:
+        DRIVE = None
+        print(f"\nGoogle Drive is not available ({err}).\nCarrying on without it: results will be downloaded to your computer every 30 minutes."
+              "\nTo use Drive instead, run this cell again and tick EVERY box in the permission window.\n")
+print(restore(OUT, DRIVE, "."), "files from an earlier session brought back")
+backup = Backup(OUT, DRIVE, send_to_browser if IN_COLAB else None, make_log(OUT))
+if IN_COLAB and not DRIVE:
+    for i in (1, 2):
+        print(f"test download {i}:", send_to_browser(f"open_skyjepa_test_{i}.zip", b"test"))
+    print("\nCHECK NOW: open_skyjepa_test_1.zip and open_skyjepa_test_2.zip must be in your Downloads folder."
+          "\nIf your browser asks whether this site may download several files, choose Allow, then run this cell again.\n")
 
 # The separate processes run the code cells above, exactly as you ran them.
 CODE = f"{WORK}/open_skyjepa_code.py"
@@ -1162,11 +1304,15 @@ if RUN == "full":
     full = prepared_file(PRESETS["full"], "full", OUT)
     N, SHARING = choose_parallel(CODE, full, PRESETS["full"], WORK)
     print("\n" + "=" * 60 + f"\nREADY FOR THE NIGHT. {len(QUEUE)} entries, {N} at a time.\nResults go to {OUT}\n" + "=" * 60, flush=True)
-    run_parallel(QUEUE, PRESETS["full"], "val", OUT, CODE, full, WORK, N, SHARING)
-    if STOP_WHEN_DONE and SAVE_TO_DRIVE:
+    run_parallel(QUEUE, PRESETS["full"], "val", OUT, CODE, full, WORK, N, SHARING, backup=backup)
+    safe = backup.save(now=True)
+    if STOP_WHEN_DONE and IN_COLAB and safe:
         from google.colab import drive, runtime
-        drive.flush_and_unmount()          # make sure everything has reached Drive
+        if backup.drive_dir:
+            drive.flush_and_unmount()      # make sure everything has reached Drive
         runtime.unassign()                 # stop using compute units
+    elif not safe:
+        print("The last backup did not work, so this machine is left on. Copy the open_skyjepa folder from the Files panel.")
 
 # %% [markdown]
 # ## Reading the results

@@ -190,9 +190,10 @@ def test_a_cut_off_stage_ends_as_if_never_cut(nb, data, tmp_path):
     path = str(tmp_path / "world.pt")
     with pytest.raises(KeyboardInterrupt):
         go(path, cut=4)
-    assert torch.load(path)["done"] == 4
+    assert torch.load(path + ".part")["done"] == 4 and not (tmp_path / "world.pt").exists()
     for again in (go(path), go(path)):                              # continue, then load the finished stage
         assert again[0] == whole[0] and all(torch.equal(a, b) for a, b in zip(again[1], whole[1]))
+        assert (tmp_path / "world.pt").exists() and not (tmp_path / "world.pt.part").exists()
 
 
 def test_relative_position_ignores_the_place_in_the_world(nb, data):
@@ -224,7 +225,10 @@ def ready(nb, tmp_path_factory):
 def test_the_list_survives_a_failure_and_skips_finished_entries(nb, ready, tmp_path, capsys):
     code, flights, work = ready
     queue = [("no such variant", 0), ("stronger SIGReg", 0), ("paper", 0)]
-    assert nb.run_parallel(queue, TINY, "val", str(tmp_path), code, flights, work, n=2, attempts=2) == [("no such variant", 0)]
+    drive = tmp_path.parent / (tmp_path.name + "_drive")
+    backup = nb.Backup(str(tmp_path), str(drive))
+    assert nb.run_parallel(queue, TINY, "val", str(tmp_path), code, flights, work, n=2, attempts=2, backup=backup) == [("no such variant", 0)]
+    assert backup.save(now=True) and (drive / "paper_s0" / "result.json").exists()
     out = capsys.readouterr().out
     assert "attempt 2 of 2: KeyError" in out and "paper, seed 0: done" in out
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
@@ -233,6 +237,68 @@ def test_the_list_survives_a_failure_and_skips_finished_entries(nb, ready, tmp_p
     before = result.stat().st_mtime_ns
     assert nb.run_parallel(queue[2:], TINY, "val", str(tmp_path), code, flights, work, n=1, attempts=1) == []
     assert result.stat().st_mtime_ns == before
+
+
+def write(folder, files):
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+
+
+def read(folder):
+    return {f.relative_to(folder).as_posix(): f.read_text() for f in folder.rglob("*") if f.is_file()}
+
+
+FILES = {"summary.md": "s", "paper_s0/world.pt": "w", "paper_s0/direct.pt.part": "p", "paper_s0/x.tmp": "t"}
+
+
+def test_backup_to_drive_and_back(nb, tmp_path):
+    out, drive, new = tmp_path / "full_v2", tmp_path / "drive", tmp_path / "again"
+    write(out, FILES)
+    b = nb.Backup(str(out), str(drive), None)
+    assert b.save() and read(drive) == {k: v for k, v in FILES.items() if k != "paper_s0/x.tmp"}
+    write(out, {"summary.md": "newer"})
+    assert b.save() and read(drive)["summary.md"] == "s"                     # too soon
+    assert b.save(now=True) and read(drive)["summary.md"] == "newer" and b.changed() == {}
+    write(new, {"summary.md": "mine"})
+    assert nb.restore(str(new), str(drive)) == 2
+    assert read(new) == {"summary.md": "mine", "paper_s0/world.pt": "w", "paper_s0/direct.pt.part": "p"}
+
+
+def test_backup_to_a_computer_and_back(nb, tmp_path):
+    out, uploads, new = tmp_path / "full_v2", tmp_path / "uploads", tmp_path / "new" / "full_v2"
+    uploads.mkdir()
+    write(out, {**FILES, "big_a": "a" * 1500, "big_b": "b" * 1500})
+    answers = iter([None] + ["sent"] * 20)
+
+    def send(name, data):
+        reply = next(answers)
+        if reply == "sent":
+            (uploads / name).write_bytes(data)
+        return reply
+    said = []
+    b = nb.Backup(str(out), None, send, said.append)
+    assert not b.save(now=True) and "browser did not answer" in said[0] and not list(uploads.iterdir())      # nothing is marked as copied
+    b.to_computer(limit=1000)
+    names = sorted(f.name for f in uploads.iterdir())
+    assert len(names) >= 2 and all(n.startswith("open_skyjepa_backup_") for n in names) and b.changed() == {}
+    new.mkdir(parents=True)
+    nb.restore(str(new), None, str(uploads))
+    assert read(new) == {k: v for k, v in read(out).items() if not k.endswith((".tmp", ".part"))}
+
+
+def test_backup_moves_to_the_computer_when_drive_fails(nb, tmp_path, monkeypatch):
+    out, sent, said = tmp_path / "full_v2", [], []
+    write(out, FILES)
+    b = nb.Backup(str(out), str(tmp_path / "drive"), lambda name, data: sent.append(name) or "sent", said.append)
+
+    def broken(*a):
+        raise OSError("Transport endpoint is not connected")
+    monkeypatch.setattr(nb.shutil, "copyfile", broken)
+    for _ in range(3):
+        b.last = 0
+        b.save()
+    assert b.drive_dir is None and len(sent) == 1 and "Drive has stopped working" in said[-1]
 
 
 def test_a_silent_entry_is_stopped(nb, ready, tmp_path, monkeypatch):
