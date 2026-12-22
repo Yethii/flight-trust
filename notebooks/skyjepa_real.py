@@ -19,7 +19,8 @@
 # | Can show | whether it works on real aerodynamics | whether it adapts to an unknown vehicle |
 # | Cannot show | adapting to a new vehicle | anything about real flight |
 #
-# **How to run:** Runtime → Change runtime type → A100 or L4 GPU, then Runtime → Run all. When Google Drive asks for
+# **How to run:** Runtime → Change runtime type → A100 or L4 GPU, then Runtime → Run all. An L4 is slower but costs far fewer
+# units. When Google Drive asks for
 # access, tick every box. Wait for **READY TO LEAVE**, then keep the tab open and the computer awake. If Colab
 # disconnects, choose Run all again and it continues from Drive.
 
@@ -49,12 +50,18 @@
 # **Decided before any full-size run (22 December 2026)**
 #
 # - **The one main question:** is SkyJEPA better than Direct on real flights, in position error (RMSE) 0.5 s ahead, on the
-#   validation recordings? It gets a verdict only when all ten seeds are finished. A gap below 5% counts as no meaningful
-#   difference; that limit is a convention, not a safety requirement.
+#   validation recordings?
+# - **Each side competes with its best setting.** SkyJEPA is trained with three SIGReg weights, Direct with two learning
+#   rates, ten seeds each. The setting with the lowest error on the *check* flights competes. Those flights are separate from
+#   the validation flights.
+# - **Why several weights:** in an earlier run on simulated flights, SkyJEPA with the weight as we read it in the paper (0.02)
+#   was exactly as good as a collapsed model (2.31 m after 1 s, 3 seeds), and better with a larger one (1.26 m at 0.5, one
+#   seed). We changed the plan because of that, before training anything on real flights.
+# - The answer is the geometric mean, over seeds, of the ratio of the two errors, with a 95% interval. It gets a verdict only
+#   when every setting is finished with ten seeds. A ratio between 0.952 and 1.05 counts as no meaningful difference; that
+#   limit is a convention, not a safety requirement.
 # - **What this can settle:** with one drone and 14 validation recordings, expect intervals of roughly ±10 to 20%. Only a
 #   large effect can be settled. The paper's own gain over its closest rival is 7%, so "not settled" is a likely answer there.
-# - Direct uses the learning rate that the paper chose for its JEPA stage. The variant `gentler rate` checks whether that
-#   holds Direct back, as `16x SIGReg` does for SkyJEPA. The main question keeps the settings above whatever they show.
 # - Everything else is exploratory. It gets 95% intervals, without a correction for the number of comparisons and without
 #   verdicts.
 # - The horizon is 0.5 s because our physics models, tested before any training, already lose the real drone's attitude by
@@ -69,7 +76,7 @@
 # | Kernel size and latent size | not stated; "about 9K" parameters | 5 and 16, which give 9,104 |
 # | Last layer of the state encoder | not stated | linear, so latents can be negative |
 # | SIGReg scale | Eq. 10 to 12 have no batch factor | multiplied by 2,048, as in the [LeJEPA code](https://github.com/rbalestr-lab/lejepa). In our short trials the latents collapsed without it |
-# | SIGReg weight | 0.02; Eq. 9 sums over latent dimensions | 0.02. The LeJEPA code averages over dimensions instead, which equals a weight of 0.32 here. The variant `16x SIGReg` uses that |
+# | SIGReg weight | 0.02; Eq. 9 sums over latent dimensions | 0.32 in `main`: the LeJEPA code averages over dimensions, and its 0.02 equals 0.32 here. Also 0.02 (`paper's weight`) and 1.28 (`heavier weight`) |
 # | Training length | 50 epochs, and a schedule of 24,000 updates; an epoch is not defined | the 24,000-update schedule |
 # | History | 10 steps, called 0.5 s; Eq. 7 has 11 | 10 states, which span 0.45 s |
 # | Position input | position is part of the state | measured from the last state of each window, for every model |
@@ -77,6 +84,7 @@
 # | Actions | motor forces, resampled with splines | the average force over each 0.05 s |
 # | Integrator | Eq. 16: one first-order step per 0.05 s | a second-order step. On the real validation flights the paper's step is 0.20 m off after 0.5 s even with perfect velocities; ours is 0.005 m off. The variant `paper's step` uses theirs |
 # | Probe | an MLP; width and schedule not stated | 3 layers, width 64; Adam, 1e-3 to 1e-5 |
+# | Random directions of SIGReg | number not stated; "not highly sensitive" to it | 16 for each of the 20 prediction steps, drawn anew for every update: 320 in all. The LeJEPA code uses 256 |
 # | Forces used by step k | Eq. 14 to 16 mix two index conventions; Fig. 3 | the latent predicted for step k+1 drives the move from k to k+1 |
 # | Predictive baseline | details not stated | trained on 20-step rollouts; its rotations stay valid by construction |
 
@@ -85,7 +93,7 @@
 import copy, hashlib, io, json, math, os, re, shutil, subprocess, sys, threading, time, zipfile
 import torch, torch.nn as nn, torch.nn.functional as F
 
-VERSION = "real-4"
+VERSION = "real-6"
 CODE = "unsaved"     # replaced by a hash of Parts 1 to 9; stored with every result, so that results of different code never mix
 G = 9.81
 DT = 0.05            # s: one model step, 20 Hz (paper Sec. V-B)
@@ -540,13 +548,14 @@ class WorldModel(Backbone):
 
 
 def sigreg(S, A, knots=17, scale=2048):
-    """SIGReg on latents S (B, K, D) along the unit directions A (D, projections), one test per rollout step, averaged. Follows
-    the LeJEPA reference code, with its batch-size factor fixed at the paper's 2,048 so that a small trial batch behaves the same."""
+    """SIGReg on latents S (B, K, D), one test per rollout step along that step's own unit directions A (K, D, directions),
+    averaged. Follows the LeJEPA reference code, with its batch-size factor fixed at the paper's 2,048 so that a small trial
+    batch behaves the same."""
     t = torch.linspace(0, 3, knots, device=S.device)
     phi = torch.exp(-t**2 / 2)
     w = torch.cat([t.new_ones(1), t.new_full((knots - 2,), 2.0), t.new_ones(1)]) * 3 / (knots - 1)
-    xt = (S @ A)[..., None] * t
-    err = (xt.cos().mean(0) - phi) ** 2 + xt.sin().mean(0) ** 2
+    xt = (S.transpose(0, 1) @ A)[..., None] * t                                        # (K, B, directions, knots)
+    err = (xt.cos().mean(1) - phi) ** 2 + xt.sin().mean(1) ** 2
     return (err @ (w * phi)).mean() * scale
 
 
@@ -648,15 +657,19 @@ VARIANTS = {                                               # settings that diffe
     "starting point": {},
     "no physics": {},
     "little data": dict(share=0.2),
-    "16x SIGReg": dict(lam=0.32),
+    "paper's weight": dict(lam=0.02),
+    "heavier weight": dict(lam=1.28),
     "gentler rate": dict(peak=2e-3),
     "paper's step": dict(order=1),
 }
 
 
+SETTINGS = {SKY: ("main", "paper's weight", "heavier weight"), DIRECT: ("main", "gentler rate")}          # what competes for the main question
+
+
 def seeds_of(kind, variant, cfg):
     """The repeats of an entry: ten for the main question, five for everything else."""
-    return list(range(min(cfg["seeds"], 10 if (kind, variant) == ("real", "main") else 5)))
+    return list(range(min(cfg["seeds"], 10 if kind == "real" and variant in SETTINGS[SKY] + SETTINGS[DIRECT] else 5)))
 
 
 def smaller(data, share):
@@ -747,7 +760,7 @@ def beat():
 
 class Objective(nn.Module):
     """A model with the loss of one training stage: "jepa", "reconstruction" or "state"."""
-    def __init__(self, model, kind, lam=0.02):
+    def __init__(self, model, kind, lam=0.32):
         super().__init__()
         self.model, self.kind, self.lam = model, kind, lam
         if kind == "reconstruction":
@@ -790,14 +803,14 @@ class Together:
         return loss.detach()
 
 
-def drawn(seeds, number, count, batch, width=16, directions=64):
-    """The windows (seeds, batch) and SIGReg directions (seeds, width, directions) of overall update `number`. They depend only
+def drawn(seeds, number, count, batch, width=16, directions=16):
+    """The windows (seeds, batch) and SIGReg directions (seeds, T, width, directions) of overall update `number`. They depend only
     on the seed and the number, and are drawn on the CPU, so they are the same for every model and on every machine."""
     chosen, A = [], []
     for s in seeds:
         gen = torch.Generator().manual_seed(1_000_003 * (s + 1) + number)
         chosen.append(torch.randint(count, (batch,), generator=gen))
-        A.append(F.normalize(torch.randn(width, directions, generator=gen), dim=0))
+        A.append(F.normalize(torch.randn(T, width, directions, generator=gen), dim=1))
     return torch.stack(chosen), torch.stack(A)
 
 
@@ -810,7 +823,7 @@ def train(name, objective, weights, learn, data, steps, batch, rates, seeds, rec
     team = Together(objective, weights, learn)
     held = next(iter(data["sets"]["check"].values()))
     few = torch.randperm(len(held["X"]), generator=torch.Generator().manual_seed(1))[:2048]
-    fixed = held["X"][few].to(device), held["U"][few].to(device), F.normalize(torch.randn(16, 64, generator=torch.Generator().manual_seed(3000)), dim=0).to(device)
+    fixed = held["X"][few].to(device), held["U"][few].to(device), F.normalize(torch.randn(T, 16, 16, generator=torch.Generator().manual_seed(3000)), dim=1).to(device)
     S = len(seeds)
     st = dict(recipe=recipe, done=0, curve=[], best=torch.full((S,), math.inf), total=torch.zeros(S))
 
@@ -824,6 +837,8 @@ def train(name, objective, weights, learn, data, steps, batch, rates, seeds, rec
         try:
             old = load_file(file)
             fine = old["recipe"] == recipe and {k: v.shape for k, v in old["params"].items()} == {k: p.shape for k, p in team.learned.items()}
+            broken = ~torch.stack([torch.isfinite(v).flatten(1).all(1) for v in old["params"].values()]).all(0)
+            fine = fine and not (broken & ~torch.isfinite(old["best"])).any()               # a seed that broke before its first good check: start again
             if fine and old["done"] < steps:
                 team.opt.load_state_dict(old["opt"])
         except Exception:                                  # a damaged file can fail in many ways
@@ -904,7 +919,7 @@ def stacked(make, seeds):
     return {k: torch.stack([e[k] for e in each]) for k in each[0]}
 
 
-def train_model(name, data, cfg, seeds, folder=None, share=1.0, lam=0.02, order=2, peak=5e-3, log=print):
+def train_model(name, data, cfg, seeds, folder=None, share=1.0, lam=0.32, order=2, peak=5e-3, log=print):
     """Train one model with all its seeds: (one trained model per seed, curves, latent checks). Every stage is saved in folder, if given."""
     device, stats = data["X"].device, data["stats"][share]
     data = smaller(data, share)
@@ -1268,20 +1283,29 @@ def verdict(low, high, margin=1.05):
     return ("the first is better, but perhaps by less than 5%" if high < 1 else "the second is better, but perhaps by less than 5%" if low > 1 else "not settled")
 
 
+BEST = "best setting"
 CONTRASTS = (                                              # (variant, model) against (variant, model); the first one, on real flights, is the main question
+    ((BEST, SKY), (BEST, DIRECT)),
+    ((BEST, SKY), ("main", REC)),
+    ((BEST, SKY), ("main", UNTRAINED)),
     (("main", SKY), ("main", DIRECT)),
-    (("main", SKY), ("main", REC)),
-    (("main", SKY), ("main", UNTRAINED)),
-    (("starting point", START), ("starting point", RESTART)),
-    (("16x SIGReg", SKY), ("main", SKY)),
-    (("16x SIGReg", SKY), ("main", DIRECT)),
+    (("paper's weight", SKY), ("main", SKY)),
+    (("heavier weight", SKY), ("main", SKY)),
+    (("paper's weight", SKY), ("main", UNTRAINED)),
     (("gentler rate", DIRECT), ("main", DIRECT)),
-    (("main", SKY), ("gentler rate", DIRECT)),
+    (("starting point", START), ("starting point", RESTART)),
     (("little data", SKY), ("little data", DIRECT)),
     (("little data", SKY), ("little data", REC)),
     (("paper's step", SKY), ("paper's step", DIRECT)),
-    (("paper's step", SKY), ("main", SKY)),
 )
+
+
+def best_setting(runs, model):
+    """The variant of model with the lowest error on the check flights, or None until all its settings are finished.
+    Validation errors play no part."""
+    if any((v, model) not in runs for v in SETTINGS[model]):
+        return None
+    return min(SETTINGS[model], key=lambda v: runs[v, model][1]["check_error"])
 
 
 def table(errors, group):
@@ -1305,10 +1329,10 @@ def table(errors, group):
 #
 # | Test | Variant | Question | Models | Seeds |
 # | --- | --- | --- | --- | --- |
-# | real | `main` | the main question | SkyJEPA, Direct, Reconstruction, Untrained | 10 |
+# | real | `main` | the main question and its controls | SkyJEPA, Direct, Reconstruction, Untrained | 10 |
+# | real | `paper's weight`, `heavier weight` | the main question: other SIGReg weights | SkyJEPA | 10 |
+# | real | `gentler rate` | the main question: another learning rate | Direct | 10 |
 # | real | `starting point` | is JEPA a good start for end-to-end training? | JEPA start; Direct, restarted | 5 |
-# | real | `16x SIGReg` | is SkyJEPA held back by its SIGReg weight? | SkyJEPA | 5 |
-# | real | `gentler rate` | is Direct held back by its learning rate? | Direct | 5 |
 # | real | `little data` | does the order change with a fifth of the training recordings? | SkyJEPA, Direct, Reconstruction | 5 |
 # | simulated | `main` | the same comparison on unknown vehicles | SkyJEPA, Direct, Reconstruction, Untrained | 5 |
 # | real | `paper's step` | what does the paper's integrator change? | SkyJEPA, Direct | 5 |
@@ -1418,11 +1442,14 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
     t0, device = time.time(), data["X"].device
     trained, curves, health = train_model(model, data, cfg, seeds, folder, log=log, **VARIANTS[variant])
     known, errors = physics[VARIANTS[variant].get("share", 1.0)], {}
+    judge = score({s: (lambda q, m=m: m(q["X"], q["U"])) for s, m in zip(seeds, trained)}, next(iter(data["sets"]["check"].values())), device)
+    check_error = sum(rmse(e[0][:, at(MAIN[kind])]) for e in judge.values()) / len(judge)
+    log(f"{kind}, {variant}, {model}: position error on the check flights, {MAIN[kind]:g} s ahead: {check_error:.4g} m")
     for name, w in data["sets"]["val"].items():
         each = score({f"{model}, seed {s}": (lambda q, m=m: m(q["X"], q["U"])) for s, m in zip(seeds, trained)}, w, device)
         errors[name] = torch.stack(list(each.values()))
         log(f"{kind}, {variant}, {name}\n{table({**each, **known[name]}, w['group'])}")
-    info = dict(identity=who, version=VERSION, code=CODE, kind=kind, variant=variant, model=model, seeds=seeds, config=cfg, data=data["id"], health=health, curves=curves,
+    info = dict(identity=who, version=VERSION, code=CODE, kind=kind, variant=variant, model=model, seeds=seeds, config=cfg, data=data["id"], health=health, curves=curves, check_error=check_error,
                 minutes=(time.time() - t0) / 60, parameters=sum(p.numel() for p in trained[0].parameters()), device=torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
                 torch=str(torch.__version__))
     with open(f"{folder}/result.json", "w") as fh:         # for people; the notebook itself reads only result.pt
@@ -1441,8 +1468,11 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
 # %%
 # Part 10 of 10: the list, the report, and running many trainings at once
 FOUR = (SKY, DIRECT, REC, UNTRAINED)
-QUEUE = [("real", "main", m) for m in FOUR] + [("real", "starting point", m) for m in (START, RESTART)] + [("real", "16x SIGReg", SKY), ("real", "gentler rate", DIRECT)] \
-    + [("real", "little data", m) for m in FOUR[:3]] + [("simulated", "main", m) for m in FOUR] + [("real", "paper's step", m) for m in FOUR[:2]] + [("real", "no physics", PREDICTIVE)]
+QUEUE = [("real", "main", SKY), ("real", "main", DIRECT), ("real", "heavier weight", SKY), ("real", "gentler rate", DIRECT), ("real", "paper's weight", SKY),
+         ("real", "main", REC), ("real", "main", UNTRAINED)] \
+    + [("simulated", "main", m) for m in FOUR] + [("real", "starting point", m) for m in (START, RESTART)] \
+    + [("real", "little data", m) for m in FOUR[:3]] + [("real", "paper's step", m) for m in FOUR[:2]] + [("real", "no physics", PREDICTIVE)]
+MAIN_ENTRIES = [("real", v, m) for m, variants in SETTINGS.items() for v in variants]
 
 
 def report(out, prepared, queue):
@@ -1464,6 +1494,13 @@ def report(out, prepared, queue):
                 sick = sum(q["spread"] < 0.1 or q["rank"] < 2 for q in h)
                 text.append(f"Latents of {m} ({v}), per seed: spread " + ", ".join(f"{q['spread']:.2f}" for q in h) + "; effective rank of 16 " + ", ".join(f"{q['rank']:.1f}" for q in h)
                             + (f". **{sick} of {len(h)} collapsed.**" if sick else "."))
+            broken = sorted({info["seeds"][i] for curve in info["curves"].values() for _, mean, check in curve for i in range(len(check)) if not (math.isfinite(mean[i]) and math.isfinite(check[i]))})
+            if broken:
+                text.append(f"**{m} ({v}): seeds {broken} stopped being finite during training; their last good check counts.**")
+        best = {m: best_setting(runs, m) for m in SETTINGS} if kind == "real" else {}
+        for m, v in best.items():
+            done = [z for z in SETTINGS[m] if (z, m) in runs]
+            text.append(f"Settings of {m}, position error on the check flights: " + (", ".join(f"{z} {runs[z, m][1]['check_error']:.4g} m" for z in done) or "none finished") + (f". Best: **{v}**." if v else ". Not all finished."))
         for name, w in data["sets"]["val"].items():
             marks = [s for s in MARKS if at(s) < w["X"].shape[1] - H]
             text += ["", f"**{name}**, {len(w['X'])} windows from {len(w['group'].unique())} " + ("vehicles" if kind == "simulated" else "recordings"), "",
@@ -1478,20 +1515,22 @@ def report(out, prepared, queue):
                     cells.append(f"{q.mean():.3g}" + (f" ± {q.std():.2g}" if len(q) > 1 and torch.isfinite(q).all() else ""))
                 text.append(f"| {v} | {m} | {len(e) if (v, m) in runs else ''} | " + " | ".join(cells) + f" | {int(torch.isinf(e[:, 0, :, at(marks[-1])]).sum())} of {e.shape[0] * e.shape[2]} |")
             lines = []
-            for one, two in CONTRASTS:
-                if one not in runs or two not in runs:
+            for pair in CONTRASTS:
+                one, two = ((best.get(m), m) if v == BEST else (v, m) for v, m in pair)
+                if one not in runs or two not in runs or pair[0][0] == BEST and kind != "real":
                     continue
                 n = min(len(runs[one][0][name]), len(runs[two][0][name]))              # the same seeds of both
                 first, second = ([e[0][:, at(MAIN[kind])] for e in runs[z][0][name][:n]] for z in (one, two))
                 ratio, lo, hi = contrast(first, second, w["group"])
                 span = "no interval" if math.isnan(lo) else f"{lo:.3f} to {hi:.3f}"
-                label = lambda z: z[1] + ("" if z[0] == "main" else f" ({z[0]})")
-                lines.append(f"- {label(one)} / {label(two)}: {ratio:.3f} ({span}); per seed " + ", ".join(f"{rmse(x) / max(rmse(y), 1e-12):.2f}" for x, y in zip(first, second)))
-                if kind == "real" and (one, two) == CONTRASTS[0]:
-                    answer = (f"**Is SkyJEPA better than Direct on real flights?** Position error {MAIN[kind]:g} s ahead, SkyJEPA / Direct: {ratio:.3f} (95% interval: {span}). "
+                label = lambda z: f"{z[1]} ({z[0]})"
+                lines.append(("- best settings: " if pair == CONTRASTS[0] else "- ") + f"{label(one)} / {label(two)}: {ratio:.3f} ({span}); per seed " + ", ".join(f"{rmse(x) / max(rmse(y), 1e-12):.2f}" for x, y in zip(first, second)))
+                if pair == CONTRASTS[0]:
+                    answer = (f"**Is SkyJEPA better than Direct on real flights?** Position error {MAIN[kind]:g} s ahead, SkyJEPA ({one[0]}) / Direct ({two[0]}): {ratio:.3f} (95% interval: {span}). "
                               + (f"Verdict: **{verdict(lo, hi)}** (first: SkyJEPA, second: Direct)." if n == 10 else f"No verdict: this needs 10 seeds, not {n}."))
                     if not math.isnan(lo):
                         (g1, g2), (s1, s2) = without_one(first, second, w["group"])
+                        answer += "\n\nThis is the geometric mean of the ratios of the seeds. The tables below average the errors themselves, so they can look a little different."
                         answer += f"\n\nLeaving out any one recording gives {g1:.3f} to {g2:.3f}; leaving out any one seed gives {s1:.3f} to {s2:.3f}."
             if lines:
                 text += ["", f"Position error {MAIN[kind]:g} s ahead, as a ratio with its 95% interval (below 1: the first model is better). Exploratory, except the main question:", *lines]
@@ -1627,21 +1666,23 @@ def choose_parallel(code, prepared, cfg, work, gpu, log=print, seconds=12):
 
 
 def sound(path):
-    """False if the file can be seen to be damaged."""
-    try:
-        if path.endswith((".pt", ".part")):
-            load_file(path)
+    """False if the checksum in front of the file does not fit. Files without one count as sound. Raises OSError if the file cannot be read."""
+    if not path.endswith((".pt", ".part", ".locked_test")):
         return True
-    except Exception:
-        return False
+    for attempt in range(3):
+        try:
+            with open(path, "rb") as fh:
+                mark, content = fh.read(32), fh.read()
+            return hashlib.sha256(content).digest() == mark
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(1)
 
 
 def progress(path):
-    """How many updates a saved training stage has done, or -1 if the file cannot be read."""
-    try:
-        return load_file(path)["done"]
-    except Exception:
-        return -1
+    """How many updates a saved training stage has done, or -1 if the file is damaged. Raises OSError if it cannot be read."""
+    return load_file(path)["done"] if sound(path) else -1
 
 
 class Backup:
@@ -1674,6 +1715,8 @@ class Backup:
     def copy(self, rel):
         """Put one file into Drive, unless an identical one is there. Raises OSError if it did not arrive."""
         source, target = f"{self.out}/{rel}", f"{self.drive_dir}/{rel}"
+        if not sound(source):
+            raise OSError("the file on this machine is damaged; the copy in Drive was left alone")
         with open(source, "rb") as fh:
             content = fh.read()
 
@@ -1738,7 +1781,7 @@ class Backup:
 
 def restore(out, drive_dir):
     """Bring back files that this machine lacks, that are damaged here but sound in Drive, or, for partial saves, that are
-    further along in Drive. Returns how many."""
+    further along in Drive. Returns how many. Raises OSError if Drive cannot be read, rather than guess."""
     back = 0
 
     def fail(err):
@@ -1829,6 +1872,7 @@ def run_parallel(queue, prepared, out, code, work, n, gpu, attempts=3, every=600
 
 # %% [run]
 RUN = "full"           #@param ["quick", "full"]
+GPU_WANTED = "A100"    #@param ["A100", "any"]
 MAX_HOURS = 10         #@param {type:"number"}
 STOP_WHEN_DONE = True  #@param {type:"boolean"}
 
@@ -1837,7 +1881,10 @@ GPU = bool(shutil.which("nvidia-smi"))
 if RUN == "full" and not (GPU and torch.cuda.is_available()):
     raise SystemExit("No GPU found. Choose Runtime > Change runtime type > A100 or L4, then Run all.")
 if GPU:
-    print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip())
+    name = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+    print("GPU:", name)
+    if GPU_WANTED not in name and GPU_WANTED != "any":
+        raise SystemExit(f"Colab gave you {name}, not {GPU_WANTED}. Choose Runtime > Change runtime type > {GPU_WANTED}, then Run all. To use this GPU anyway, set GPU_WANTED to any.")
 print(os.cpu_count(), "CPU cores; PyTorch", torch.__version__)
 OUT, WORK, DRIVE = os.path.abspath(f"skyjepa_real/{VERSION}_{RUN}"), os.path.abspath("work_real"), None      # results stay here; a backup copies them
 IN_COLAB = "google.colab" in sys.modules
@@ -1896,7 +1943,7 @@ real = ready_file("real", PRESETS[RUN], f"{OUT}/real.pt", OUT)
 small = ready_file("simulated", PRESETS["quick"], f"{TRIAL}/simulated.pt", TRIAL)
 tiny = {**PRESETS["quick"], **({k: PRESETS["full"][k] for k in ("batch", "seeds")} if GPU else {})}         # on a GPU, with the real batch size and all seeds
 check = {"real": (real, tiny), "simulated": (small, tiny)}
-bad, late = run_parallel(QUEUE, check, TRIAL, CODE_FILE, TRIAL, n=min(4, os.cpu_count()), gpu=GPU, attempts=1, stop_at=time.time() + 3600)
+bad, late = run_parallel(QUEUE, check, TRIAL, CODE_FILE, TRIAL, n=2, gpu=GPU, pause=(5,), stop_at=time.time() + 3600)
 if bad or late or "could not be written" in open(f"{TRIAL}/summary.md", encoding="utf-8").read():
     raise SystemExit(f"The self-check failed for {bad or late or 'the summary'}. Do not leave this running.")
 print("Self-check passed.")
@@ -1907,13 +1954,23 @@ if RUN == "full":
     files = {"real": (real, PRESETS["full"]), "simulated": (simulated, PRESETS["full"])}
     N, RATE = choose_parallel(CODE_FILE, simulated, PRESETS["full"], WORK, GPU)
     left = [q for q in QUEUE if not os.path.exists(f"{entry_folder(OUT, *q)}/result.pt")]
-    hours = lambda entries: sum(updates(m, files[k][1]) for k, _, m in entries) / RATE / 3600
+
+    def finish(entries, wanted):
+        """Hours until the last of `wanted` is done, if N entries run side by side in list order at the measured speed."""
+        slots, last = [0.0] * N, 0.0
+        for q in entries:
+            i = slots.index(min(slots))
+            slots[i] += updates(q[2], files[q[0]][1]) / (RATE / N) / 3600
+            last = max(last, slots[i]) if q in wanted else last
+        return last
+    main, whole = finish(left, MAIN_ENTRIES), finish(left, left)
     if DRIVE and not backup.save(now=True):
         raise SystemExit("Copying to Google Drive does not work. Do not leave this running.")
     stop_at = BEGAN + 3600 * MAX_HOURS - 1800              # half an hour is kept for the last copy
     print("\n" + "=" * 70 + f"\nREADY TO LEAVE. {len(left)} entries left, {N} at a time."
-          f"\nRoughly {hours([q for q in left if q[:2] == ('real', 'main')]):.1f} hours to the main question and its two controls, {hours(left):.1f} hours for everything."
-          f"\nTraining stops {(stop_at - time.time()) / 3600:.1f} hours from now at the latest. Run all again continues where it stopped."
+          f"\nRoughly {main:.1f} hours to the main question, {whole:.1f} hours for everything."
+          f"\nTraining stops {(stop_at - time.time()) / 3600:.1f} hours from now at the latest, and the last copy follows. Run all again continues where it stopped."
+          + ("\nThe whole list will NOT fit in that time; the main question comes first." if whole > (stop_at - time.time()) / 3600 else "") + 
           f"\nThe machine is released only when every result is in Drive.\nResults go to {DRIVE or OUT}\n" + "=" * 70, flush=True)
     try:
         failed, late = run_parallel(QUEUE, files, OUT, CODE_FILE, WORK, N, GPU, backup=backup, stop_at=stop_at)
@@ -1923,7 +1980,8 @@ if RUN == "full":
     for attempt in range(6):                               # a short Drive fault must not decide
         if safe := backup.save(now=True):
             break
-        time.sleep(300)
+        if attempt < 5:
+            time.sleep(300)
     print("Every result compared with its copy in Drive:", safe)
     if STOP_WHEN_DONE and IN_COLAB:
         try:

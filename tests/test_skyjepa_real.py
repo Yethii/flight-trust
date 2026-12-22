@@ -288,11 +288,11 @@ def test_integrator(nb):
 
 def test_sigreg_matches_direct_integration(nb):
     S = torch.randn(64, 3, 16, generator=torch.Generator().manual_seed(0)) * 0.7 + 0.1
-    A = torch.nn.functional.normalize(torch.randn(16, 5, generator=torch.Generator().manual_seed(5)), dim=0)
+    A = torch.nn.functional.normalize(torch.randn(3, 16, 5, generator=torch.Generator().manual_seed(5)), dim=1)
     total = 0
     for k in range(3):
         for d in range(5):
-            h = S[:, k].numpy() @ A[:, d].numpy()
+            h = S[:, k].numpy() @ A[k, :, d].numpy()
             t = torch.linspace(-3, 3, 33).double().numpy()
             gap = [abs(sum(complex(math.cos(a * b), math.sin(a * b)) for b in h) / len(h) - math.exp(-a * a / 2)) ** 2 * math.exp(-a * a / 2) for a in t]
             total += sum((gap[i] + gap[i + 1]) / 2 * (t[i + 1] - t[i]) for i in range(32))
@@ -335,7 +335,7 @@ def test_first_stage_gradients(nb, sim):
         m.zero_grad()
         f().backward()
         return torch.cat([p.grad.flatten() for p in m.parameters()])
-    A = torch.nn.functional.normalize(torch.randn(16, 64), dim=0)
+    A = torch.nn.functional.normalize(torch.randn(20, 16, 16), dim=1)
     whole, fit, reg = gradient(lambda: nb.jepa_loss(m, X, U, A, 0.02)), gradient(lambda: nb.jepa_loss(m, X, U, A, 0.0)), gradient(lambda: nb.sigreg(m.rollout(X, U), A))
     close(whole, fit + 0.02 * reg, atol=1e-4, rtol=1e-3)
     assert reg.abs().max() > 0
@@ -406,24 +406,25 @@ def test_every_model_gets_the_same_budget_weights_and_settings(nb, sim, monkeypa
     head, net = "model.world.head.weight", "model.probe.net.0.weight"
     moved = {n: [round(float((getattr(r[1][1], "world").head.weight - first[head][1]).mean()), 4), round(float((r[1][1].probe.net[0].weight - first[net][1]).mean()), 4)] for n, r in runs.items() if n != nb.PREDICTIVE}
     assert moved == {nb.SKY: [0.25, 0.25], nb.REC: [0.25, 0.25], nb.UNTRAINED: [0, 0.25], nb.DIRECT: [0.25, 0.25], nb.START: [0.5, 0.25], nb.RESTART: [0.5, 0.5]}       # which stage trains what
-    assert all({x["lam"] for x in c[n]} == {0.02} and {x["order"] for x in c[n]} == {2} for n in names[:-1])
+    assert all({x["lam"] for x in c[n]} == {0.32} and {x["order"] for x in c[n]} == {2} for n in names[:-1])
     assert {n: len(r[2]) for n, r in runs.items()} == {n: 3 if n in (nb.SKY, nb.START) else 0 for n in names}
-    assert {x["lam"] for x in run(nb.SKY, **nb.VARIANTS["16x SIGReg"])[0].values()} == {0.32}
+    assert [{x["lam"] for x in run(nb.SKY, **nb.VARIANTS[v])[0].values()} for v in nb.SETTINGS[nb.SKY]] == [{0.32}, {0.02}, {1.28}]
     assert max(run(nb.DIRECT, **nb.VARIANTS["gentler rate"])[0]["all"]["rates"]) == pytest.approx(2e-3, rel=1e-3)
     paper, members, _ = run(nb.SKY, **nb.VARIANTS["paper's step"])
     assert {x["order"] for x in paper.values()} == {1} and members[0].probe.order == 1
     assert {x["windows"] for x in run(nb.REC, **nb.VARIANTS["little data"])[0].values()} == {len(nb.smaller(sim, 0.2)["starts"])} and len(sim["starts"]) > 3 * calls[0]["windows"]
-    recipes = [json.dumps(run(nb.SKY, **nb.VARIANTS[v])[0]["probe"]["recipe"]) for v in ("main", "little data", "16x SIGReg", "paper's step")]
+    recipes = [json.dumps(run(nb.SKY, **nb.VARIANTS[v])[0]["probe"]["recipe"]) for v in ("main", "little data", "paper's weight", "paper's step")]
     assert len(set(recipes)) == 4
 
 
 def test_the_list_and_its_seeds(nb):
     full, tiny = nb.PRESETS["full"], nb.PRESETS["quick"]
-    assert nb.QUEUE[:2] == [("real", "main", nb.SKY), ("real", "main", nb.DIRECT)] and len(set(nb.QUEUE)) == len(nb.QUEUE) == 18
+    assert set(nb.QUEUE[:5]) == set(nb.MAIN_ENTRIES) and len(nb.MAIN_ENTRIES) == 5 and len(set(nb.QUEUE)) == len(nb.QUEUE) == 19
+    assert all(nb.seeds_of(k, v, full) == list(range(10)) for k, v, _ in nb.MAIN_ENTRIES)
     assert nb.seeds_of("real", "main", full) == list(range(10)) and nb.seeds_of("simulated", "main", full) == nb.seeds_of("real", "little data", full) == list(range(5)) and nb.seeds_of("real", "main", tiny) == [0, 1]
     assert nb.updates(nb.UNTRAINED, full) == 10000 and nb.updates(nb.SKY, full) == nb.updates(nb.DIRECT, full) == 34000
     listed = {(v, m) for _, v, m in nb.QUEUE}
-    assert all(z in listed for pair in nb.CONTRASTS for z in pair) and nb.CONTRASTS[0] == (("main", nb.SKY), ("main", nb.DIRECT))
+    assert all(z in listed or z[0] == nb.BEST for pair in nb.CONTRASTS for z in pair) and nb.CONTRASTS[0] == ((nb.BEST, nb.SKY), (nb.BEST, nb.DIRECT))
     assert len({nb.entry_folder("o", *q) for q in nb.QUEUE}) == len(nb.QUEUE) and all(nb.VARIANTS[v].get("share", 1.0) in nb.SHARES[k] for k, v, _ in nb.QUEUE)
 
 
@@ -439,7 +440,7 @@ def plain_training(nb, sim, kind, seed, steps, first):
     for k in range(steps):
         chosen, A = nb.drawn([seed], first + k, len(sim["starts"]), 16)
         X, U = nb.batch_of(sim, sim["starts"][chosen[0]], nb.T)
-        loss = nb.jepa_loss(m.world, X, U, A[0], 0.02) if kind == "jepa" else nb.state_loss(m(X, U), X)
+        loss = nb.jepa_loss(m.world, X, U, A[0], 0.32) if kind == "jepa" else nb.state_loss(m(X, U), X)
         opt.param_groups[0]["lr"] = 1e-3 * (k + 1)
         opt.zero_grad()
         loss.backward()
@@ -483,7 +484,8 @@ def test_the_same_update_uses_the_same_windows_in_every_model(nb, sim):
     a, A = nb.drawn([3, 8], 7, 1000, 50)
     b, B = nb.drawn([8], 7, 1000, 50)
     assert torch.equal(a[1], b[0]) and torch.equal(A[1], B[0]) and not torch.equal(a[0], a[1]) and not torch.equal(a[1], nb.drawn([8], 8, 1000, 50)[0][0])
-    close(A.norm(dim=1), torch.ones(2, 64))
+    close(A.norm(dim=2), torch.ones(2, 20, 16))
+    assert not torch.equal(A[0, 0], A[0, 1])                                                # every prediction step has its own directions
 
     class See(torch.nn.Module):
         kind = "state"
@@ -524,6 +526,23 @@ def pull(nb, sim, objective, start, steps=300, checks=10):
     return nb.train("one", objective, {"w": torch.tensor(start)[:, None]}, ("w",), sim, steps, 4, lambda k: 0.01, list(range(len(start))), "r", log=lambda s: None, checks=checks)
 
 
+def test_each_copy_gets_exactly_its_own_gradient(nb):
+    class Square(torch.nn.Module):
+        kind = "state"
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(2))
+
+        def forward(self, X, U, A):
+            return (X * self.w**2).sum()
+    team = nb.Together(Square(), {"w": torch.tensor([[1.0, 2.0], [0.1, 0.2], [30.0, 40.0]])}, ("w",))
+    X = torch.tensor([[0.01, 0.01], [1.0, 1.0], [1.0, 1.0]])
+    loss = team.update(X, X, X, 1e-3)
+    close(loss, torch.tensor([0.05, 0.05, 2500.0]))
+    close(team.learned["w"].grad, torch.tensor([[0.02, 0.04], [0.2, 0.4], [0.3, 0.4]]), atol=1e-6, rtol=0)        # 2 x w; only the last one is longer than 0.5, and clipped
+
+
 def test_every_seed_keeps_its_own_best_check(nb, sim):
     got, curve = pull(nb, sim, Pull(), [0.0, 0.35, 1.4])
     last = [c[2] for c in curve]
@@ -543,6 +562,28 @@ def test_one_broken_seed_does_not_harm_the_others(nb, sim):
     assert math.isnan(curve[-1][2][0]) and torch.isfinite(got["w"]).all() and got["w"][1] == alone["w"][0] and any("seeds [0] are not finite" in s for s in said)
     with pytest.raises(RuntimeError, match="not finite"):
         nb.train("one", Breaks(), {"w": torch.tensor([[1.5]])}, ("w",), sim, 20, 4, lambda k: 0.01, [0], "r", log=lambda s: None)
+
+
+def test_a_poisoned_partial_save_is_not_continued(nb, sim, tmp_path):
+    path, ill = str(tmp_path / "w.pt"), [True]
+
+    class Ill(Pull):
+        def forward(self, X, U, A):
+            return super().forward(X, U, A) * (float("nan") if ill[0] and torch.is_grad_enabled() else 1.0)
+    def go(cut=None):
+        calls = []
+
+        def lr(k):
+            if k == cut and calls.append(k) is None and len(calls) > 1:                        # once for the recipe, once in training
+                raise KeyboardInterrupt
+            return 0.01
+        return nb.train("one", Ill(), {"w": torch.zeros(2, 1)}, ("w",), sim, 40, 4, lr, [0, 1], "r", ckpt=path, save_every=0, log=lambda s: None, checks=2)
+    with pytest.raises(KeyboardInterrupt):
+        go(cut=7)
+    assert nb.progress(path + ".part") == 7
+    ill[0] = False
+    got, _ = go()
+    assert torch.isfinite(got["w"]).all() and (tmp_path / "w.pt.part.unusable").exists()
 
 
 def test_the_check_set_picks_the_weights_and_validation_is_never_read(nb, sim):
@@ -693,42 +734,59 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
         return e
     nb.save_file(dict(data=data, physics={1.0: {"as flown": {"Standard physics": flat(70)}}, 0.2: {"as flown": {"Standard physics": flat(90)}}}, code=nb.CODE), file)
 
-    def put(variant, model, values, identity=None, change=lambda e: e):
+    def put(variant, model, values, check, identity=None, change=lambda e: e, curve=1.0):
         folder = pathlib.Path(nb.entry_folder(str(out), "real", variant, model))
         folder.mkdir(parents=True, exist_ok=True)
         health = [dict(spread=0.9 if v != values[0] else 0.01, rank=9.0, missed=0.1) for v in values] if model == nb.SKY else []
-        nb.save_file(dict(errors={"as flown": change(torch.stack([flat(v) for v in values]))}, info=dict(identity=identity or nb.identity("real", variant, model, cfg, data), health=health)), str(folder / "result.pt"))
+        info = dict(identity=identity or nb.identity("real", variant, model, cfg, data), health=health, check_error=check, seeds=list(range(len(values))), curves={"all": [(1, [1.0] * len(values), [curve] + [1.0] * (len(values) - 1))]})
+        nb.save_file(dict(errors={"as flown": change(torch.stack([flat(v) for v in values]))}, info=info), str(folder / "result.pt"))
         return folder / "result.pt"
     report = lambda: nb.report(str(out), {"real": (file, cfg)}, [q for q in nb.QUEUE if q[0] == "real"])
+    ten = lambda first: [first + s for s in range(10)]
     assert "no answer yet" in report()
-    sky, direct = [10.0 + s for s in range(10)], [40.0 + s for s in range(10)]
-    put("main", nb.SKY, sky)
-    put("16x SIGReg", nb.SKY, [5.0 + s for s in range(5)])
-    put("gentler rate", nb.DIRECT, [20.0 + s for s in range(5)])
-    put("little data", nb.SKY, [30.0 + s for s in range(5)])
+    put("main", nb.SKY, ten(10.0), 5.0)
+    put("paper's weight", nb.SKY, ten(8.0), 6.0)                                              # better on validation, worse on the check flights: must not be chosen
+    put("main", nb.DIRECT, ten(30.0), 4.0)
+    put("gentler rate", nb.DIRECT, ten(40.0), 3.0, curve=math.nan)                            # the other way round: must be chosen
+    put("little data", nb.SKY, [30.0 + s for s in range(5)], 9.0)
     text = report()
     row = lambda v, m: [c.strip() for c in next(line for line in text.splitlines() if line.startswith(f"| {v} | {m} |")).split("|")]
     assert row("main", nb.SKY)[3:6] == ["10", "1.22e+03 ± 88", "14.5 ± 3"] and row("little data", nb.SKY)[3:6:2] == ["5", "32 ± 1.6"]
     assert row("no network", "Standard physics")[5] == "70" and row("no network, little data", "Standard physics")[5] == "90"
     assert row("main", nb.SKY)[9].startswith("8.41e+03") and row("main", nb.SKY)[12:15] == ["2.99e+03 ± 3", "14.5 ± 3", f"0 of {10 * W}"]        # rotation, velocity, median, lost
-    assert "Finished: 4 of 14 entries. **Missing: main, Direct + probe;" in text and "**1 of 10 collapsed.**" in text and "Verdict:" not in text and "no answer yet" in text
+    assert "Finished: 5 of 15 entries. **Missing: heavier weight, SkyJEPA;" in text and "**1 of 10 collapsed.**" in text and "Verdict:" not in text and "no answer yet" in text
+    assert "gentler rate): seeds [0] stopped being finite" in text and "Best: **gentler rate**" in text and "Not all finished" in text
     mean = lambda a, b, n: math.exp(sum(math.log((a + s) / (b + s)) for s in range(n)) / n)
-    assert f"- SkyJEPA (16x SIGReg) / SkyJEPA: {mean(5, 10, 5):.3f} (" in text and f"- SkyJEPA / Direct + probe (gentler rate): {mean(10, 20, 5):.3f} (" in text
-    path = put("main", nb.DIRECT, direct)
+    assert f"- SkyJEPA (paper's weight) / SkyJEPA (main): {mean(8, 10, 10):.3f} (" in text and f"- SkyJEPA (main) / Direct + probe (main): {mean(10, 30, 10):.3f} (" in text
+    path = put("heavier weight", nb.SKY, ten(20.0), 7.0)
     text = report()
-    assert f"SkyJEPA / Direct: {mean(10, 40, 10):.3f} (95% interval: " in text and "Verdict: **the first is better**" in text and "per seed 0.25, 0.27, 0.29, 0.30" in text and "Leaving out any one recording" in text
+    assert f"SkyJEPA (main) / Direct (gentler rate): {mean(10, 40, 10):.3f} (95% interval: " in text and "Verdict: **the first is better**" in text and "Leaving out any one recording" in text
+    assert "- best settings: SkyJEPA (main) / Direct + probe (gentler rate): " in text and "per seed 0.25, 0.27, 0.29, 0.30" in text
     good = path.read_bytes()
     for i in range(50, len(good), len(good) // 7):                                            # one changed byte anywhere: counts as missing
         path.write_bytes(good[:i] + bytes([good[i] ^ 64]) + good[i + 1:])
         assert "no answer yet" in report()
     for change in (lambda e: e[:9], lambda e: e[:, :, :-1], lambda e: e[..., :-1], lambda e: e.double(), lambda e: -e, lambda e: e * float("nan")):       # so does a wrong shape or value
-        put("main", nb.DIRECT, direct, change=change)
+        put("heavier weight", nb.SKY, ten(20.0), 7.0, change=change)
         assert "no answer yet" in report()
-    put("main", nb.DIRECT, direct, change=lambda e: torch.where(e == 40.0, torch.tensor(math.inf), e))
-    assert "Verdict: **cannot be judged**" in report()                                        # lost rollouts are not hidden
-    put("main", nb.DIRECT, direct, identity="something else")                                 # sound, but made by something else: refused
+    put("heavier weight", nb.SKY, ten(20.0), 1.0, change=lambda e: torch.where(e == 20.0, torch.tensor(math.inf), e))
+    assert "SkyJEPA (heavier weight)" in report() and "Verdict: **cannot be judged**" in report()          # lost rollouts are not hidden
+    put("heavier weight", nb.SKY, ten(20.0), 7.0, identity="something else")                  # sound, but made by something else: refused
     with pytest.raises(RuntimeError, match="other code"):
         report()
+
+
+def test_no_verdict_without_ten_seeds(nb, sim, tmp_path):
+    cfg = {**TINY, "seeds": 5}
+    data = {**{k: v for k, v in sim.items() if k not in ("S", "L")}, "kind": "real", "sets": {"val": {"as flown": sim["sets"]["val"]["as flown"]}}}
+    nb.save_file(dict(data=data, physics={1.0: {"as flown": {}}}, code=nb.CODE), str(tmp_path / "real.pt"))
+    for (_, variant, m), v in zip(nb.MAIN_ENTRIES, (1.0, 1.0, 1.0, 2.0, 2.0)):
+        folder = pathlib.Path(nb.entry_folder(str(tmp_path), "real", variant, m))
+        folder.mkdir(parents=True)
+        errors = {"as flown": torch.full((5, 3, len(data["sets"]["val"]["as flown"]["group"]), 60), v)}
+        nb.save_file(dict(errors=errors, info=dict(identity=nb.identity("real", variant, m, cfg, data), health=[], check_error=1.0, seeds=[0, 1, 2, 3, 4], curves={})), str(folder / "result.pt"))
+    text = nb.report(str(tmp_path), {"real": (str(tmp_path / "real.pt"), cfg)}, nb.QUEUE[:5])
+    assert "SkyJEPA (main) / Direct (main): 0.500" in text and "No verdict: this needs 10 seeds, not 5." in text and "Verdict:" not in text
 
 
 def test_prepared_flights_must_match_their_settings(nb, ready):
@@ -758,22 +816,31 @@ def read(folder):
 
 def test_backup_and_restore(nb, tmp_path, monkeypatch):
     out, drive, new, said = tmp_path / "out", tmp_path / "drive", tmp_path / "new", []
-    write(out, {"summary.md": "s", "a/world.pt.part": "p", "a/x.tmp": "t"})
+    pack = lambda name, v: ((out / name).parent.mkdir(parents=True, exist_ok=True), nb.save_file({"done": v}, str(out / name)))
+    write(out, {"summary.md": "s", "a/x.tmp": "t"})
+    pack("a/world.pt.part", 1)
     b = nb.Backup(str(out), str(drive), said.append)
-    assert b.save(now=True) and read(drive) == {"summary.md": "s", "a/world.pt.part": "p"}
+    names = lambda folder: sorted(f.relative_to(folder).as_posix() for f in folder.rglob("*") if f.is_file())
+    assert b.save(now=True) and names(drive) == ["a/world.pt.part", "summary.md"]
     (out / "a/world.pt.part").unlink()
-    write(out, {"a/world.pt": "done", "summary.md": "newer", "a/errors.pt": "e"})
-    assert b.save(now=True) and read(drive) == {"summary.md": "newer", "a/world.pt": "done", "a/errors.pt": "e"}
+    write(out, {"summary.md": "newer"})
+    pack("a/world.pt", 2)
+    pack("a/result.pt", 3)
+    assert b.save(now=True) and names(drive) == ["a/result.pt", "a/world.pt", "summary.md"] and (drive / "summary.md").read_text() == "newer"
     (drive / "a/world.pt").unlink()                                                          # lost or changed in Drive after it was copied
-    write(drive, {"a/errors.pt": "?"})
-    assert b.save(now=True) and read(drive)["a/world.pt"] == "done" and read(drive)["a/errors.pt"] == "e"
+    (drive / "a/result.pt").write_bytes(b"?")
+    assert b.save(now=True) and [nb.progress(str(drive / f"a/{n}.pt")) for n in ("world", "result")] == [2, 3]
+    good = (out / "a/result.pt").read_bytes()
+    (out / "a/result.pt").write_bytes(good[:-1] + b"!")                                      # damaged here: the good copy in Drive must survive, and nothing counts as safe
+    assert not b.save(now=True) and nb.progress(str(drive / "a/result.pt")) == 3 and "left alone" in said[-1]
+    assert nb.restore(str(out), str(drive)) == 1 and b.save(now=True)
     write(new, {"summary.md": "mine"})
-    assert nb.restore(str(new), str(drive)) == 2 and read(new) == {"summary.md": "mine", "a/world.pt": "done", "a/errors.pt": "e"}
+    assert nb.restore(str(new), str(drive)) == 2 and nb.progress(str(new / "a/world.pt")) == 2 and (new / "summary.md").read_text() == "mine"
     write(out, {"summary.md": "newest"})
     monkeypatch.setattr(nb.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("Transport endpoint is not connected")))
     assert not b.save(now=True) and "not connected" in said[-1]
     monkeypatch.undo()
-    assert read(drive)["summary.md"] == "newer" and b.save(now=True) and read(drive)["summary.md"] == "newest"
+    assert (drive / "summary.md").read_text() == "newer" and b.save(now=True) and (drive / "summary.md").read_text() == "newest"
     monkeypatch.setattr(nb.os, "walk", lambda *a, **k: (_ for _ in ()).throw(PermissionError("no")))
     assert not b.save(now=True)                                                              # an unreadable folder is not an empty one
     monkeypatch.undo()
@@ -792,6 +859,13 @@ def test_restore_prefers_the_save_that_is_further_along_or_undamaged(nb, tmp_pat
     (out / "c.pt").write_bytes(b"damaged")
     assert nb.restore(str(out), str(drive)) == 2
     assert [nb.progress(str(out / n)) for n in ("a.pt.part", "b.pt.part", "c.pt")] == [200, 300, 50]
+    real_open = open
+    monkeypatch.setattr(nb.time, "sleep", lambda s: None)
+    nb.save_file({"done": 900}, str(drive / "a.pt.part"))
+    monkeypatch.setitem(nb.__dict__, "open", lambda p, *a: (_ for _ in ()).throw(OSError("Drive is slow")) if str(p).startswith(str(drive)) else real_open(p, *a))
+    with pytest.raises(OSError, match="slow"):                                                # an unreadable save in Drive is not an old one
+        nb.restore(str(out), str(drive))
+    monkeypatch.delitem(nb.__dict__, "open")
     monkeypatch.setattr(nb.os, "scandir", lambda p: (_ for _ in ()).throw(PermissionError("no")))
     with pytest.raises(PermissionError):
         nb.restore(str(out), str(drive))                                                     # an unreadable Drive is not an empty one
@@ -843,7 +917,7 @@ def test_the_machine_is_released_only_when_everything_is_in_drive(nb, tmp_path, 
              "drive": types.SimpleNamespace(flush_and_unmount=flush), "run_parallel": lambda *a, **k: done.append("run") or limits.append(k["stop_at"] - space["BEGAN"]) or ([], [])}
     exec(compile(cell, "last cell", "exec"), space)
     assert limits == [pytest.approx(1800)]                                                   # MAX_HOURS counts from the first cell, less half an hour for the last copy
-    assert done == ["run"] + ["wait"] * (1 if copied else 6) + (["flush"] if copied and connected else []) + (["release"] if copied and flushed and connected else [])
+    assert done == ["run"] + ["wait"] * (1 if copied else 5) + (["flush"] if copied and connected else []) + (["release"] if copied and flushed and connected else [])
 
 
 @pytest.fixture(scope="module")
