@@ -26,7 +26,7 @@ def notebook(text):
         if kind != "markdown":
             cell.update(execution_count=None, outputs=[])
         nb.append(cell)
-    meta = {"accelerator": "GPU", "colab": {"provenance": []}, "kernelspec": {"name": "python3", "display_name": "Python 3"}, "language_info": {"name": "python"}}
+    meta = {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "A100"}, "kernelspec": {"name": "python3", "display_name": "Python 3"}, "language_info": {"name": "python"}}
     return {"cells": nb, "metadata": meta, "nbformat": 4, "nbformat_minor": 5}
 
 

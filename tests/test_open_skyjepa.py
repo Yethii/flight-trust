@@ -206,20 +206,54 @@ def test_relative_position_ignores_the_place_in_the_world(nb, data):
         assert (gap.abs().max() < 1e-4) == relative
 
 
-def test_the_list_survives_a_failure_and_skips_finished_entries(nb, tmp_path, monkeypatch, capsys):
-    cfg = dict(domains=20, flights_per_domain=2, warmup=1, cosine=2, probe_steps=2, batch=8, eval_starts=1)
-    real = nb.jepa_loss
-    monkeypatch.setitem(nb.__dict__, "jepa_loss", lambda m, X, U, g, lam, scale: real(m, X, U, g, lam, scale) if scale == 2048 else (torch.tensor(float("nan"), requires_grad=True), None))
-    queue = [("SIGReg as printed", 0), ("stronger SIGReg", 0)]
-    assert nb.run_queue(queue, cfg, "val", str(tmp_path), "cpu", attempts=1) == [("SIGReg as printed", 0)]
-    assert not (tmp_path / "SIGReg_as_printed_s0" / "result.json").exists() and (tmp_path / "stronger_SIGReg_s0" / "result.json").exists()
-    text = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "| stronger SIGReg | SkyJEPA | 1 |" in text and "Fitted physics" in text and "SIGReg as printed" not in text
-    capsys.readouterr()
-    monkeypatch.setitem(nb.__dict__, "jepa_loss", real)
-    assert nb.run_queue(queue, cfg, "val", str(tmp_path), "cpu", attempts=1) == []
+TINY = dict(domains=20, flights_per_domain=2, warmup=1, cosine=2, probe_steps=2, batch=8, eval_starts=1)
+
+
+@pytest.fixture(scope="module")
+def ready(nb, tmp_path_factory):
+    """The code file and the prepared flights that separate processes read, as the notebook writes them."""
+    work = tmp_path_factory.mktemp("work")
+    parts = [body for kind, body in build.cells((HERE / "open_skyjepa.py").read_text(encoding="utf-8")) if kind == "code"]
+    assert len(parts) == 9 and all(p.startswith(f"# Part {i + 1} of 9") for i, p in enumerate(parts))
+    code = work / "code.py"
+    code.write_text("\n\n".join(parts) + "\n\nif __name__ == '__main__':\n    worker(json.loads(sys.argv[1]))\n", encoding="utf-8")
+    nb.prepare(TINY, "val", str(work / "flights.pt"), "cpu", log=lambda s: None)
+    return str(code), str(work / "flights.pt"), str(work)
+
+
+def test_the_list_survives_a_failure_and_skips_finished_entries(nb, ready, tmp_path, capsys):
+    code, flights, work = ready
+    queue = [("no such variant", 0), ("stronger SIGReg", 0), ("paper", 0)]
+    assert nb.run_parallel(queue, TINY, "val", str(tmp_path), code, flights, work, n=2, attempts=2) == [("no such variant", 0)]
     out = capsys.readouterr().out
-    assert "stronger SIGReg, seed 0: already done" in out and "SIGReg as printed, seed 0: done" in out
+    assert "attempt 2 of 2: KeyError" in out and "paper, seed 0: done" in out
+    text = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "| paper | JEPA + fine-tuning | 1 |" in text and "| stronger SIGReg | SkyJEPA | 1 |" in text and "Fitted physics" in text
+    result = tmp_path / "paper_s0" / "result.json"
+    before = result.stat().st_mtime_ns
+    assert nb.run_parallel(queue[2:], TINY, "val", str(tmp_path), code, flights, work, n=1, attempts=1) == []
+    assert result.stat().st_mtime_ns == before
+
+
+def test_a_silent_entry_is_stopped(nb, ready, tmp_path, monkeypatch):
+    code, flights, work = ready
+    sleeper = tmp_path / "sleep.py"
+    sleeper.write_text("import time; time.sleep(60)")
+    assert nb.run_parallel([("paper", 1)], TINY, "val", str(tmp_path), str(sleeper), flights, work, n=1, attempts=1, stuck=2) == [("paper", 1)]
+
+
+def test_speed_test_counts_and_reports_failure(nb, ready, tmp_path):
+    code, flights, _ = ready
+    assert nb.speed(2, code, flights, TINY, str(tmp_path), seconds=1) > 0
+    broken = tmp_path / "broken.py"
+    broken.write_text("raise SystemExit(1)")
+    assert nb.speed(2, str(broken), flights, TINY, str(tmp_path), seconds=1) == 0
+
+
+def test_fewer_vehicles_changes_only_the_training_split(nb, data):
+    few = nb.fewer_vehicles(data, 0.25)
+    assert set(data["dom"][few["split"]["train"]].tolist()) == {0, 1, 2, 3}
+    assert all(torch.equal(few["split"][k], data["split"][k]) for k in ("val", "test"))
 
 
 def test_learning_rate_schedule(nb):
