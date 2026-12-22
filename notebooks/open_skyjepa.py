@@ -1,0 +1,821 @@
+# %% [markdown]
+# # An open, runnable SkyJEPA
+#
+# An unofficial, from-the-paper implementation of the world model in
+# *SkyJEPA: Learning Long-Horizon World Models for Zero-Shot Sim-to-Real Control of Quadrotors*
+# ([arXiv 2606.23444v2](https://arxiv.org/abs/2606.23444v2)).
+#
+# The [official repository](https://github.com/arplaboratory/SkyJEPA) says its training, evaluation and deployment
+# code "will be released soon". When this notebook was written (21 December 2026) it held a README, a licence and
+# images, so nothing here is copied from it, and nothing here can be checked against it.
+#
+# **What this notebook does**
+#
+# | Part of the paper | Here |
+# | --- | --- |
+# | Simulated, randomised training flights (Sec. IV-E, V-B, Table I) | yes, with a simpler tracking controller |
+# | JEPA world model with SIGReg (Sec. IV-A, IV-B) | yes |
+# | Physics-inspired probe (Sec. IV-C) | yes |
+# | Open-loop prediction test (Table III, Fig. 8) | yes, on our own simulated flights |
+# | Control with MPPI (Sec. IV-D) | not yet |
+# | Real flights (Tables IV and V) | no |
+#
+# **What it adds**
+#
+# 1. **The same network without JEPA.** The paper never trains its physics-inspired integrator end to end, without
+#    the latent-prediction stage. That comparison says whether JEPA itself helps.
+# 2. **Physics baselines with no learning:** nominal parameters, and parameters fitted to the same 0.5 s of history
+#    that the networks read.
+# 3. **A split by vehicle.** No test vehicle appears in training. The paper does not say how it split its data.
+# 4. **Uncertainty** on every comparison, resampled over whole vehicles.
+#
+# **How to run:** Runtime → Change runtime type → GPU, then Runtime → Run all. `quick` only checks that everything
+# works, and its numbers mean nothing. `full` uses the paper's data size and training length.
+
+# %% [markdown]
+# ## Choices the paper does not settle
+#
+# Every one of these can change the numbers. They are choices, not facts from the paper.
+#
+# | Item | Paper | Here |
+# | --- | --- | --- |
+# | TCN kernel size, latent size | not stated; "about 9K" parameters in total | kernel 5 and latent size 16, which give 9,104 |
+# | Output of the state encoder | not stated | a final linear layer: a TCN ends in ReLU, and values that are never negative cannot match a Gaussian |
+# | SIGReg scale | Eq. 10 to 12 have no batch-size factor | multiplied by 2,048, the paper's batch size, as in the [authors' LeJEPA code](https://github.com/rbalestr-lab/lejepa), which has the same 17 knots and weight 0.02. In our short trials the latents collapsed at factors of 1, 64 and 256, and did not at 1,024 and 2,048 |
+# | Random projections | not stated | 256, as in that code |
+# | Probe network and schedule | not stated | 3-layer MLP, width 64; Adam, 1e-3 to 1e-5 |
+# | Which latent drives which step | Eq. 14 to 16 mix two index conventions | the latent predicted for step k+1 drives the move from k to k+1 |
+# | Recorded action | "motor forces" | the commanded force, before motor lag and the unknown thrust coefficient |
+# | Reference amplitude and time unit | not stated | amplitude 1 to 5 m, time sped up 1 to 3 times, capped at 10 m/s and 10 m/s² |
+# | Tracking controller | mix of NMPC and MPPI | a cascaded controller with random gains and motor noise |
+# | Drag units, inertia, arm length | not stated | N s/m; Flightmare's inertia rule and arm length |
+
+# %%
+import json, math, os, time
+import torch, torch.nn as nn, torch.nn.functional as F
+
+G = 9.81
+DT = 0.05            # s: one model step, 20 Hz (paper Sec. V-B)
+H, T = 10, 20        # history steps and training rollout steps (Sec. V-C)
+HORIZON = 60         # steps of the open-loop test, 3 s (Fig. 8)
+M_NOM, ARM = 1.3, 0.17                                   # kg (Sec. V-A); m, Flightmare
+J_NOM = (0.01408875, 0.01408875, 0.021915833)            # kg m^2: m l^2 / 12 * (4.5, 4.5, 7), Flightmare's rule
+KAPPA, F_MAX = 0.016, 12.75                              # yaw torque per newton (m), Flightmare; N per motor (thrust-to-weight 4:1)
+
+PRESETS = {
+    "quick": dict(domains=40, flights_per_domain=5, warmup=10, cosine=40, probe_steps=40, batch=64, eval_starts=3),
+    "full": dict(domains=500, flights_per_domain=40, warmup=4000, cosine=20000, probe_steps=10000, batch=2048, eval_starts=3),
+}
+
+# %% [markdown]
+# ## 1. The simulator
+#
+# A rigid body with linear drag and first-order motor lag, as the paper describes. The state is position, velocity,
+# rotation matrix (stored column by column) and body rates: 18 numbers. The action is four commanded motor forces.
+#
+# For each vehicle, everything that matters reduces to 11 numbers, which is also what makes fitting possible later:
+#
+# $$\dot v = c_T \Big(\sum_i s_i\Big) r_z - R\,\mathrm{diag}(c_D)\,R^\top v - g e_3,\qquad
+# \dot\omega = c_\omega \odot \mathrm{mix}(s) + \gamma \odot (\omega_y\omega_z,\ \omega_z\omega_x,\ \omega_x\omega_y),\qquad
+# \dot s = (u - s)/\tau$$
+#
+# Here $c_T = k_f/m$, $c_D = D/m$, $c_\omega$ is torque per newton over inertia, and $\gamma$ holds the inertia ratios
+# of the gyroscopic term.
+
+# %%
+MIX = torch.tensor([[-1., -1, 1, 1], [-1, 1, 1, -1], [1, -1, 1, -1]])     # roll, pitch, yaw signs of the four motors (X layout)
+
+
+def lumped(m, J, kf, km, D, tau):
+    """(B, 11): c_T, c_wx, c_wy, c_wz, c_Dx, c_Dy, c_Dz, tau, gamma_x, gamma_y, gamma_z. kf and km are factors of nominal."""
+    a = ARM / math.sqrt(2)
+    Jx, Jy, Jz = J.unbind(-1)
+    return torch.stack([kf / m, a * kf / Jx, a * kf / Jy, KAPPA * km / Jz, *(D / m[:, None]).unbind(-1), tau,
+                        (Jy - Jz) / Jx, (Jz - Jx) / Jy, (Jx - Jy) / Jz], -1)
+
+
+def deriv(x, s, L):
+    """Time derivative of the 18-number state for motor forces s (B, 4), in commanded newtons."""
+    v, rx, ry, rz, w = x[:, 3:6], x[:, 6:9], x[:, 9:12], x[:, 12:15], x[:, 15:18]
+    drag = sum(L[:, 4 + i, None] * (r * v).sum(-1, keepdim=True) * r for i, r in enumerate((rx, ry, rz)))
+    dv = L[:, :1] * s.sum(-1, keepdim=True) * rz - drag
+    dv = torch.cat([dv[:, :2], dv[:, 2:] - G], -1)
+    wx, wy, wz = w[:, :1], w[:, 1:2], w[:, 2:]
+    dR = torch.cat([wz * ry - wy * rz, wx * rz - wz * rx, wy * rx - wx * ry], -1)      # R [w]x, column by column
+    dw = L[:, 1:4] * (s @ MIX.to(s).T) + L[:, 8:11] * torch.cat([wy * wz, wz * wx, wx * wy], -1)
+    return torch.cat([v, dv, dR, dw], -1)
+
+
+def orthonormalise(x):
+    """One Newton step of R towards the nearest rotation matrix: R (3 I - R^T R) / 2."""
+    C = x[:, 6:15].reshape(-1, 3, 3)                                  # rows are the columns of R
+    C = 1.5 * C - 0.5 * (C @ C.transpose(1, 2)) @ C
+    return torch.cat([x[:, :6], C.reshape(-1, 9), x[:, 15:]], -1)
+
+
+def advance(x, s, u, L, dt, substeps):
+    """Hold command u for dt. Motor lag is exact; the rigid body uses RK4. Returns (x, s)."""
+    h = dt / substeps
+    half, full = torch.exp(-0.5 * h / L[:, 7:8]), torch.exp(-h / L[:, 7:8])
+    for _ in range(substeps):
+        s_half, s_full = u + (s - u) * half, u + (s - u) * full
+        k1 = deriv(x, s, L)
+        k2 = deriv(x + h / 2 * k1, s_half, L)
+        k3 = deriv(x + h / 2 * k2, s_half, L)
+        k4 = deriv(x + h * k3, s_full, L)
+        x, s = orthonormalise(x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)), s_full
+    return x, s
+
+
+def sample_vehicles(n, gen, device="cpu"):
+    """Table I: mass, thrust and torque coefficients +-50%, inertia +-30%, motor lag 0.01 to 0.1 s, drag 0.1 to 0.5."""
+    r = lambda lo, hi, *shape: lo + (hi - lo) * torch.rand(n, *shape, generator=gen)
+    p = dict(m=M_NOM * r(.5, 1.5), J=torch.tensor(J_NOM) * r(.7, 1.3, 3), kf=r(.5, 1.5), km=r(.5, 1.5), D=r(.1, .5, 3), tau=r(.01, .1))
+    return {k: v.to(device) for k, v in p.items()}
+
+
+def nominal_lumped(n, device="cpu"):
+    one = torch.ones(n, device=device)
+    return lumped(M_NOM * one, torch.tensor(J_NOM, device=device).expand(n, 3), one, one, 0.3 * one[:, None].expand(n, 3), 0.055 * one)
+
+# %% [markdown]
+# ## 2. The training flights
+#
+# Reference paths come from the paper's Gaussian process: each axis is a sum of three periodic kernels, with the stated
+# length scales and periods. Such a process is an infinite sum of sines with known weights, so we can draw from it
+# exactly and differentiate it exactly. A controller then flies each path at 100 Hz, on a vehicle whose parameters it
+# does not know. Like a real autopilot, it has only an estimate of its hover throttle, here within 10%.
+
+# %%
+PERIODS = torch.tensor([[37., 61, 13], [17, 23, 52], [19, 29, 53]])       # s, per axis (Sec. V-B)
+LENGTHS = torch.tensor([1.3, 3.0, 4.0])
+N_HARM = 7           # cosines per kernel; the rest add less than 1e-7
+
+
+def kernel_weights():
+    """Weight of each cosine in each kernel, (3, N_HARM + 1), from
+    exp(-2 sin^2(pi t / p) / l^2) = e^-z [I_0(z) + 2 sum_j I_j(z) cos(2 pi j t / p)], with z = 1 / l^2 and Bessel functions I_j."""
+    z = (1 / LENGTHS**2).double()
+    bessel = torch.stack([sum((z / 2) ** (2 * i + j) / float(math.factorial(i) * math.factorial(i + j)) for i in range(9)) for j in range(N_HARM + 1)], -1)
+    return torch.exp(-z)[:, None] * bessel * torch.tensor([1.] + [2.] * N_HARM)
+
+
+def reference_paths(n, times, gen):
+    """Position, velocity and acceleration (n, len(times), 3) of n random paths."""
+    weight = kernel_weights()
+    omega = 2 * math.pi * torch.arange(N_HARM + 1.) / PERIODS[..., None]                     # (3 axes, 3 kernels, harmonics)
+    a, b = (torch.randn(n, 3, 3, N_HARM + 1, generator=gen) * weight.sqrt().float() for _ in range(2))
+    amp, speed = 1 + 4 * torch.rand(n, 1, 1, generator=gen), 1 + 2 * torch.rand(n, 1, 1, generator=gen)
+    phase = omega[None, ..., None] * (speed * times)[:, None, :, :].unsqueeze(2)             # (n, 3, 3, harmonics, times)
+    c, s = torch.cos(phase), torch.sin(phase)
+    a, b, om = a[..., None], b[..., None], omega[None, ..., None]
+    pos = (a * c + b * s).sum((2, 3)).transpose(1, 2) * amp
+    vel = (om * (b * c - a * s)).sum((2, 3)).transpose(1, 2) * amp * speed
+    acc = (-om**2 * (a * c + b * s)).sum((2, 3)).transpose(1, 2) * amp * speed**2
+    shrink = torch.minimum(10 / vel.norm(dim=-1).amax(1).clamp(min=1e-6), 10 / acc.norm(dim=-1).amax(1).clamp(min=1e-6)).clamp(max=1)[:, None, None]
+    pos = pos - pos[:, :1]
+    return pos * shrink, vel * shrink, acc * shrink
+
+
+def frame(z, yaw):
+    """Rotation matrix (B, 3, 3), columns = body axes, with body z along z and heading yaw."""
+    z = F.normalize(z, dim=-1)
+    head = torch.stack([torch.cos(yaw), torch.sin(yaw), torch.zeros_like(yaw)], -1)
+    y = F.normalize(torch.linalg.cross(z, head), dim=-1)
+    return torch.stack([torch.linalg.cross(y, z), y, z], -1)
+
+
+@torch.no_grad()
+def fly(p, gen, seconds=10.0, device="cpu"):
+    """Fly one random path per vehicle row of p. Returns 20 Hz states (n, 201, 18), actions (n, 200, 4), motor forces (n, 201, 4), tracking error (n,)."""
+    n, dt, every = len(p["m"]), 0.01, round(DT / 0.01)
+    steps = round(seconds / dt)
+    sizes = [len(c) for c in torch.arange(n).split(250)]                             # small pieces, to keep memory low
+    ref = [torch.cat(r).to(device) for r in zip(*[reference_paths(m, dt * torch.arange(steps + 1.), gen) for m in sizes])]
+    rnd = lambda *shape: torch.rand(n, *shape, generator=gen).to(device)
+    jitter = lambda *shape: 0.7 * (1.3 / 0.7) ** rnd(*shape)
+    yaw0, yaw_rate = 2 * math.pi * rnd(), rnd() - 0.5
+    kp, kv, ki = 3.0 * jitter(1), 2.5 * jitter(1), 0.5
+    kR, kw = jitter(1) * torch.tensor([60., 60, 20], device=device), jitter(1) * torch.tensor([15., 15, 8], device=device)
+    hover = (p["kf"] / p["m"] * M_NOM * (0.9 + 0.2 * rnd()))[:, None]                 # estimated thrust per command, relative to nominal
+    noise_std, rho = 0.5 * rnd(1), math.exp(-dt / 0.05)                               # N; motor noise with a 50 ms memory
+    L = lumped(**p)
+    a = ARM / math.sqrt(2)
+    alloc = torch.linalg.inv(torch.cat([torch.ones(1, 4), MIX * torch.tensor([[a], [a], [KAPPA]])])).to(device)
+    J = torch.tensor(J_NOM, device=device)
+    R = frame(ref[2][:, 0] + torch.tensor([0, 0, G], device=device), yaw0)
+    x = torch.cat([ref[0][:, 0] + 0.2 * (rnd(3) - 0.5), ref[1][:, 0] + 0.4 * (rnd(3) - 0.5), R.transpose(1, 2).reshape(n, 9), rnd(3) - 0.5], -1)
+    s = (M_NOM * G / 4 / hover).expand(n, 4).clone().clamp(0, F_MAX)
+    integral, ou, held, miss = torch.zeros(n, 3, device=device), torch.zeros(n, 4, device=device), 0, 0
+    X, U, S = [x], [], [s]
+    for k in range(steps):
+        p_r, v_r, a_r = (r[:, k] for r in ref)
+        e = p_r - x[:, :3]
+        integral = (integral + e * dt).clamp(-3, 3)
+        a_cmd = a_r + (kp * e).clamp(-8, 8) + kv * (v_r - x[:, 3:6]) + ki * integral
+        lateral = a_cmd[:, :2] * (12 / a_cmd[:, :2].norm(dim=-1, keepdim=True).clamp(min=12))
+        thrust_vec = torch.cat([lateral, (a_cmd[:, 2:] + G).clamp(min=3.0)], -1)
+        R = x[:, 6:15].reshape(n, 3, 3).transpose(1, 2)
+        Rd = frame(thrust_vec, yaw0 + yaw_rate * k * dt)
+        E = Rd.transpose(1, 2) @ R - R.transpose(1, 2) @ Rd
+        e_R = 0.5 * torch.stack([E[:, 2, 1], E[:, 0, 2], E[:, 1, 0]], -1)
+        alpha = -kR * e_R - kw * x[:, 15:18]
+        force = M_NOM * (thrust_vec * R[:, :, 2]).sum(-1, keepdim=True) / hover
+        ou = rho * ou + math.sqrt(1 - rho**2) * noise_std * torch.randn(n, 4, generator=gen).to(device)
+        u = (torch.cat([force, J * alpha], -1) @ alloc.T + ou).clamp(0, F_MAX)
+        x, s = advance(x, s, u, L, dt, 2)
+        held, miss = held + u / every, miss + e.norm(dim=-1) / steps
+        if (k + 1) % every == 0:
+            X.append(x); U.append(held); S.append(s)
+            held = 0
+    return torch.stack(X, 1), torch.stack(U, 1), torch.stack(S, 1), miss
+
+
+def make_data(domains, flights_per_domain, seed=0, device="cpu", chunk=5000):
+    """All flights, split 80/10/10 by vehicle. Flights that blow up are dropped and counted."""
+    gen = torch.Generator().manual_seed(seed)
+    veh = sample_vehicles(domains, gen)
+    dom = torch.arange(domains).repeat_interleave(flights_per_domain)
+    dom = dom[torch.randperm(len(dom), generator=gen)]
+    parts = [fly({k: v[d].to(device) for k, v in veh.items()}, gen, device=device) for d in dom.split(chunk)]
+    X, U, S, miss = (torch.cat(z) for z in zip(*parts))
+    ok = (torch.isfinite(X).all(-1).all(-1) & (X[..., 15:18].norm(dim=-1).amax(1) < 30) & (X[..., 3:6].norm(dim=-1).amax(1) < 30)).cpu()
+    n_tr, n_va = round(0.8 * domains), round(0.1 * domains)          # vehicles are random draws, so take them in order
+    part = torch.where(dom < n_tr, 0, torch.where(dom < n_tr + n_va, 1, 2))
+    data = dict(X=X, U=U, S=S, miss=miss, dom=dom, L=lumped(**veh)[dom].to(device), dropped=int((~ok).sum()))
+    data["split"] = {name: torch.nonzero(ok & (part == i))[:, 0] for i, name in enumerate(("train", "val", "test"))}
+    return data
+
+# %% [markdown]
+# ## 3. The world model
+#
+# **Stage 1.** Two small temporal convolution networks turn the last 10 states and the last 10 actions into a latent
+# state $s_t$ and a latent action $z_t$. A GRU rolls the latent state forward. Training pulls each predicted latent
+# towards the encoding of the real future (Eq. 9). SIGReg keeps the latents spread out like a unit Gaussian, so the
+# encoder cannot cheat by mapping everything to one point (Eq. 10 to 13).
+#
+# **Stage 2.** The world model is frozen. A probe reads each predicted latent and outputs a small correction to the
+# linear acceleration and a 3×4 matrix that turns motor forces into angular acceleration. A simple integrator then
+# produces the states (Eq. 14 to 17).
+
+# %%
+class TCN(nn.Module):
+    """Causal temporal convolutions with residual blocks (Bai et al. 2018, without weight norm or dropout). Reads (B, C, time); returns the last step."""
+    def __init__(self, c_in, channels, kernel=5):
+        super().__init__()
+        self.blocks, self.kernel = nn.ModuleList(), kernel
+        for i, c in enumerate(channels):
+            self.blocks.append(nn.ModuleList([nn.Conv1d(c_in, c, kernel, dilation=2**i), nn.Conv1d(c, c, kernel, dilation=2**i),
+                                              nn.Conv1d(c_in, c, 1) if c_in != c else nn.Identity()]))
+            c_in = c
+
+    def forward(self, x):
+        for i, (c1, c2, skip) in enumerate(self.blocks):
+            pad = (self.kernel - 1) * 2**i
+            y = F.relu(c2(F.pad(F.relu(c1(F.pad(x, (pad, 0)))), (pad, 0))))
+            x = F.relu(y + skip(x))
+        return x[..., -1]
+
+
+def windows_of(seq, length):
+    """(B, N, C) -> (B, N - length + 1, C, length): every run of `length` steps."""
+    return seq.unfold(1, length, 1)
+
+
+class Backbone(nn.Module):
+    """The two encoders and the GRU cell, shared by every learned model here."""
+    def __init__(self, stats, latent=16):
+        super().__init__()
+        for k, v in stats.items():
+            self.register_buffer(k, v)
+        self.enc_x, self.enc_u = TCN(18, [8, 8, 16]), TCN(4, [4, 4, 8])
+        self.to_latent, self.gru = nn.Linear(16, latent), nn.GRUCell(latent + 8, 24)
+
+    def encode_x(self, X):
+        w = windows_of((X - self.x_mean) / self.x_std, H)
+        return self.to_latent(self.enc_x(w.flatten(0, 1))).unflatten(0, w.shape[:2])
+
+    def encode_u(self, U):
+        w = windows_of((U - self.u_mean) / self.u_std, H)
+        return self.enc_u(w.flatten(0, 1)).unflatten(0, w.shape[:2])
+
+
+class WorldModel(Backbone):
+    """Stage 1. X (B, >= H, 18) are true states, U (B, H - 1 + K, 4) the actions up to the last predicted move."""
+    def __init__(self, stats, latent=16):
+        super().__init__(stats, latent)
+        self.head = nn.Linear(24, latent)
+
+    def rollout(self, X, U):
+        z, s = self.encode_u(U), self.encode_x(X[:, :H])[:, 0]
+        h, out = s.new_zeros(len(s), 24), []
+        for k in range(z.shape[1]):
+            h = self.gru(torch.cat([s, z[:, k]], -1), h)
+            s = self.head(h)
+            out.append(s)
+        return torch.stack(out, 1)                                  # predicted latents of steps 1 .. K
+
+
+def sigreg(S, gen, projections=256, knots=17, scale=2048):
+    """SIGReg on latents S (B, K, D), one test per rollout step, averaged. Follows the LeJEPA reference code,
+    with its batch-size factor fixed at the paper's 2,048 so that a small trial batch behaves the same."""
+    t = torch.linspace(0, 3, knots, device=S.device)
+    phi = torch.exp(-t**2 / 2)
+    w = torch.full((knots,), 2 * 3 / (knots - 1), device=S.device)
+    w[[0, -1]] /= 2
+    A = F.normalize(torch.randn(S.shape[-1], projections, generator=gen, device=S.device), dim=0)
+    xt = (S @ A)[..., None] * t
+    err = (xt.cos().mean(0) - phi) ** 2 + xt.sin().mean(0) ** 2
+    return (err @ (w * phi)).mean() * scale
+
+
+def so3_exp(phi):
+    """Rotation matrices exp([phi]x) for phi (B, 3)."""
+    th2 = (phi**2).sum(-1)[..., None, None]
+    th = (th2 + 1e-12).sqrt()
+    x, y, z = phi.unbind(-1)
+    o = torch.zeros_like(x)
+    K = torch.stack([o, -z, y, z, o, -x, -y, x, o], -1).unflatten(-1, (3, 3))
+    return torch.eye(3, device=phi.device) + torch.sin(th) / th * K + (1 - torch.cos(th)) / (th2 + 1e-12) * (K @ K)
+
+
+def euler_step(x, u, dv, K):
+    """Eq. 15 and 16: one 0.05 s step from state x with motor forces u, correction dv (B, 3) and matrix K (B, 3, 4)."""
+    p, v, R, w = x[:, :3], x[:, 3:6], x[:, 6:15].unflatten(-1, (3, 3)).transpose(1, 2), x[:, 15:18]
+    acc = u.sum(-1, keepdim=True) / M_NOM * R[:, :, 2] + dv - torch.tensor([0, 0, G], device=x.device)
+    w_dot = (K @ u[..., None])[..., 0]
+    R_next = R @ so3_exp(w * DT)
+    return torch.cat([p + v * DT, v + acc * DT, R_next.transpose(1, 2).flatten(1), w + w_dot * DT], -1)
+
+
+class Probe(nn.Module):
+    """Eq. 14: latent -> (dv, K), then the integrator. Outputs are scaled by data statistics, not by vehicle parameters."""
+    def __init__(self, stats, d_in=16, layers=3):
+        super().__init__()
+        self.register_buffer("dv_scale", stats["dv_scale"])
+        self.register_buffer("K_scale", stats["K_scale"])
+        dims = [d_in] + [64] * (layers - 1) + [15]
+        self.net = nn.Sequential(*[m for i in range(layers) for m in ([nn.Linear(dims[i], dims[i + 1])] + ([nn.ReLU()] if i < layers - 1 else []))])
+
+    def forces(self, s):
+        o = self.net(s)
+        return o[..., :3] * self.dv_scale, (o[..., 3:] * self.K_scale.repeat_interleave(4)).unflatten(-1, (3, 4))
+
+    def integrate(self, latents, x, U):
+        dv, K = self.forces(latents)
+        out = []
+        for k in range(latents.shape[1]):
+            x = euler_step(x, U[:, k], dv[:, k], K[:, k])
+            out.append(x)
+        return torch.stack(out, 1)
+
+
+class SkyJEPA(nn.Module):
+    """Frozen world model plus probe."""
+    def __init__(self, world, stats):
+        super().__init__()
+        self.world, self.probe = world.requires_grad_(False), Probe(stats)
+
+    def forward(self, X, U):
+        with torch.no_grad():
+            s = self.world.rollout(X, U)
+        return self.probe.integrate(s, X[:, H - 1], U[:, H - 1:])
+
+# %% [markdown]
+# ## 4. The learned models it must beat
+#
+# - **Direct + physics probe.** The same encoders, GRU, probe and integrator, trained end to end on the state error in
+#   one stage. No latent targets, no SIGReg. If SkyJEPA is not better than this, the JEPA stage is not what helps.
+# - **Predictive.** The usual autoregressive model: the same encoders and GRU predict the change in state, which is fed
+#   back in as input. This follows the paper's "Predictive" baseline, whose architecture is not stated.
+
+# %%
+class DirectPI(nn.Module):
+    def __init__(self, stats):
+        super().__init__()
+        self.world, self.probe = WorldModel(stats), Probe(stats)
+
+    def forward(self, X, U):
+        return self.probe.integrate(self.world.rollout(X, U), X[:, H - 1], U[:, H - 1:])
+
+
+class Predictive(Backbone):
+    def __init__(self, stats):
+        super().__init__(stats)
+        self.head = nn.Linear(24, 18)
+
+    def forward(self, X, U):
+        z, hist = self.encode_u(U), X[:, :H]
+        h, out = X.new_zeros(len(X), 24), []
+        for k in range(z.shape[1]):
+            h = self.gru(torch.cat([self.encode_x(hist)[:, 0], z[:, k]], -1), h)
+            x = hist[:, -1] + self.head(h) * self.dx_std
+            hist = torch.cat([hist[:, 1:], x[:, None]], 1)
+            out.append(x)
+        return torch.stack(out, 1)
+
+# %% [markdown]
+# ## 5. Training
+#
+# The world model uses the paper's settings: Adam with weight decay 1e-5, gradients clipped at 0.5, a learning rate that
+# rises to 5e-3 over 4,000 updates and then falls to 1e-4 over 20,000, and batches of 2,048. The two rival models get the
+# same settings and the same number of updates. SkyJEPA also gets its separate probe stage, so it trains for longer than
+# they do.
+#
+# **Watch the latent check** printed after stage 1. A healthy world model has a spread near 1 and uses most of its 16
+# dimensions. In a short trial of 2,000 updates with batches of 128, ours reached a spread of 0.68 and an effective rank
+# of 3. Whether the full run gets further is not known yet.
+
+# %%
+def statistics(data):
+    """Means and scales from training flights only."""
+    ids = data["split"]["train"][:4000]
+    X, U = data["X"][ids], data["U"][ids]
+    d = X[:, 1:] - X[:, :-1]
+    acc = d[..., 3:6] / DT - U.sum(-1, keepdim=True) / M_NOM * X[:, :-1, 12:15] + torch.tensor([0, 0, G], device=X.device)
+    flat = lambda z: z.flatten(0, 1)
+    return dict(x_mean=flat(X).mean(0), x_std=flat(X).std(0), u_mean=flat(U).mean(0), u_std=flat(U).std(0), dx_std=flat(d).std(0),
+                dv_scale=flat(acc).std(0), K_scale=flat(d[..., 15:18] / DT).std(0) / flat(U - U.mean(-1, keepdim=True)).std())
+
+
+def batch_of(data, ids, starts, steps):
+    """States (B, H + steps, 18) and actions (B, H - 1 + steps, 4) from flight ids and first steps."""
+    i = starts[:, None] + torch.arange(H + steps, device=starts.device)
+    return data["X"][ids[:, None], i], data["U"][ids[:, None], i[:, :-1]]
+
+
+def lr_schedule(k, warmup, cosine, peak=5e-3, last=1e-4):
+    if k < warmup:
+        return peak * (k + 1) / warmup
+    return last + 0.5 * (peak - last) * (1 + math.cos(math.pi * min(1, (k - warmup) / cosine)))
+
+
+def state_loss(pred, X):
+    """Eq. 17: squared error of the full state, summed over its 18 numbers, averaged over steps and batch."""
+    return ((pred - X[:, H:]) ** 2).sum(-1).mean()
+
+
+def jepa_loss(model, X, U, gen, lam=0.02, scale=2048):
+    """Eq. 13. Targets keep their gradient, as in the paper: SIGReg, not a stop-gradient, prevents collapse."""
+    pred, target = model.rollout(X, U), model.encode_x(X)[:, 1:]
+    fit = ((pred - target) ** 2).sum(-1).mean()
+    return fit + lam * sigreg(pred, gen, scale=scale), fit
+
+
+def train(params, loss_fn, data, steps, batch, lr_of, seed, name):
+    """Adam on random windows of the training flights. Raises if the loss stops being finite."""
+    params = [p for p in params if p.requires_grad]
+    device, ids = data["X"].device, data["split"]["train"].to(data["X"].device)
+    opt = torch.optim.Adam(params, lr=1e-3, weight_decay=1e-5)
+    gen = torch.Generator(device).manual_seed(1000 + seed)
+    n_start, t0, curve, total = data["X"].shape[1] - (H + T) + 1, time.time(), [], 0.0
+    for k in range(steps):
+        for g in opt.param_groups:
+            g["lr"] = lr_of(k)
+        f = ids[torch.randint(len(ids), (batch,), generator=gen, device=device)]
+        loss = loss_fn(*batch_of(data, f, torch.randint(n_start, (batch,), generator=gen, device=device), T), gen)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(params, 0.5)
+        opt.step()
+        total = total + loss.detach()
+        if (k + 1) % max(1, steps // 10) == 0:
+            curve.append((k + 1, (total / max(1, steps // 10)).item()))
+            total = 0.0
+            if not math.isfinite(curve[-1][1]):
+                raise RuntimeError(f"{name}: loss is not finite at update {k + 1}")
+            left = (time.time() - t0) / (k + 1) * (steps - k - 1)
+            print(f"  {name}: update {k + 1:6d}/{steps}  loss {curve[-1][1]:.4g}  about {left / 60:.1f} min left")
+    return curve
+
+
+@torch.no_grad()
+def latent_health(model, data, split="val", n=2000):
+    """Collapse check on the model's own predictions: per-dimension spread (should be near 1), effective rank (at most 16),
+    and the share of the target latents' variance that the prediction misses (0 is perfect)."""
+    ids = data["split"][split].to(data["X"].device)
+    ids = ids[torch.arange(n, device=ids.device) % len(ids)]
+    X, U = batch_of(data, ids, torch.arange(n, device=ids.device) % (data["X"].shape[1] - H - T + 1), T)
+    s, target = model.rollout(X, U)[:, -1], model.encode_x(X)[:, -1]
+    ev = torch.linalg.eigvalsh(torch.cov(s.T).cpu()).clamp(min=0)
+    q = ev / ev.sum().clamp(min=1e-30)
+    return dict(std_mean=s.std(0).mean().item(), effective_rank=torch.exp(-(q * (q + 1e-30).log()).sum()).item(),
+                unexplained=(((s - target) ** 2).sum() / ((target - target.mean(0)) ** 2).sum()).item())
+
+
+def train_all(data, cfg, seed=0):
+    """The three learned models from one seed."""
+    device, stats = data["X"].device, statistics(data)
+    steps = cfg["warmup"] + cfg["cosine"]
+    lr = lambda k: lr_schedule(k, cfg["warmup"], cfg["cosine"])
+    torch.manual_seed(seed)
+    world = WorldModel(stats).to(device)
+    direct, predictive = DirectPI(stats).to(device), Predictive(stats).to(device)
+    curves = {"world model": train(world.parameters(), lambda X, U, g: jepa_loss(world, X, U, g)[0], data, steps, cfg["batch"], lr, seed, "SkyJEPA stage 1")}
+    health = latent_health(world, data)
+    print("  latent check:", {k: round(v, 3) for k, v in health.items()})
+    if health["std_mean"] < 0.1 or health["effective_rank"] < 2:
+        print("  WARNING: the latents have collapsed. Do not read SkyJEPA's numbers below as a fair test of the method.")
+    elif health["effective_rank"] < 8:
+        print("  NOTE: the latents use fewer than half of their 16 dimensions, so stage 1 may be under-trained or partly collapsed.")
+    sky = SkyJEPA(world, stats).to(device)
+    n = cfg["probe_steps"]
+    curves["probe"] = train(sky.probe.parameters(), lambda X, U, g: state_loss(sky(X, U), X), data, n, cfg["batch"],
+                            lambda k: 1e-5 + 0.5 * (1e-3 - 1e-5) * (1 + math.cos(math.pi * k / n)), seed, "SkyJEPA stage 2 (probe)")
+    for name, m in (("Direct + physics probe", direct), ("Predictive", predictive)):
+        curves[name] = train(m.parameters(), lambda X, U, g, m=m: state_loss(m(X, U), X), data, steps, cfg["batch"], lr, seed, name)
+    return {"SkyJEPA": sky, "Direct + physics probe": direct, "Predictive": predictive}, curves, health
+
+# %% [markdown]
+# ## 6. Physics with no training
+#
+# - **Nominal physics:** the simulator's equations with the nominal vehicle's numbers.
+# - **Fitted physics:** the same equations, with nine vehicle numbers and the four starting motor forces fitted to the
+#   same 0.5 s of history that the networks read. The only prior knowledge is the average and spread of those numbers
+#   over the *training* vehicles.
+# - **True parameters:** told the real vehicle numbers and motor forces. Its error comes only from averaging the 100 Hz
+#   commands to 20 Hz, so no method on these inputs should be expected to beat it by much.
+#
+# **This favours physics.** The fit uses the same equations that made the data. On a real vehicle, the equations would
+# be wrong in ways this test cannot show.
+
+# %%
+N_FIT = 9            # fitted vehicle numbers
+
+
+def complete(theta, tau_floor=0.005):
+    """Lumped vector (B, 11) from nine logs: c_T, three c_w, three c_D, tau and km / kf. The last only sets the gyroscopic terms."""
+    q = theta.exp()
+    Jx, Jy, Jz = (ARM / math.sqrt(2)) / q[:, 1], (ARM / math.sqrt(2)) / q[:, 2], KAPPA * q[:, 8] / q[:, 3]       # inertia over kf
+    return torch.cat([q[:, :7], q[:, 7:8].clamp(min=tau_floor), torch.stack([(Jy - Jz) / Jx, (Jz - Jx) / Jy, (Jx - Jy) / Jz], -1)], -1)
+
+
+def fit_logs(L):
+    """The nine logs of a true lumped vector: the inverse of complete()."""
+    a = ARM / math.sqrt(2)
+    ratio = (a / L[:, 2] - L[:, 8] * a / L[:, 1]) * L[:, 3] / KAPPA                    # Jz = Jy - gamma_x Jx
+    return torch.cat([L[:, :8], ratio[:, None]], -1).log()
+
+
+def motor_history(s0, U, tau):
+    """Motor force at every step boundary: (B, K + 1, 4) from s0 (B, 4) and commands U (B, K, 4)."""
+    keep, s = torch.exp(-DT / tau), [s0]
+    for k in range(U.shape[1]):
+        s.append(U[:, k] + (s[-1] - U[:, k]) * keep)
+    return torch.stack(s, 1)
+
+
+def one_step_miss(L, s0, X, U):
+    """Velocity and body-rate error (B, H - 1, 6) of predicting each history state from the true one before it."""
+    B, K = U.shape[:2]
+    s = motor_history(s0, U, L[:, 7:8])[:, :-1]
+    pred, _ = advance(X[:, :-1].flatten(0, 1), s.flatten(0, 1), U.flatten(0, 1), L.repeat_interleave(K, 0), DT, 5)
+    e = (pred - X[:, 1:].flatten(0, 1)).unflatten(0, (B, K))
+    return torch.cat([e[..., 3:6], e[..., 15:18]], -1)
+
+
+def fit_prior(data):
+    """Mean and spread of the nine logs over training vehicles, and the one-step miss of the true parameters on training flights."""
+    ids = data["split"]["train"]
+    theta = fit_logs(data["L"][ids].double())
+    f = ids[:2000]
+    miss = one_step_miss(data["L"][f].double(), data["S"][f, 50].double(), data["X"][f, 50:50 + H].double(), data["U"][f, 50:50 + H - 1].double())
+    return dict(mean=theta.mean(0), std=theta.std(0), sigma=miss.flatten(0, 1).pow(2).mean(0).sqrt())
+
+
+@torch.no_grad()
+def fit_physics(X, U, prior, iters=8, h=1e-4):
+    """Maximum a posteriori fit by damped Gauss-Newton. X (B, H, 18) and U (B, H - 1, 4) are the history only."""
+    X, U = X.double(), U.double()
+    B, n = len(X), N_FIT + 4
+    mean = torch.cat([prior["mean"].expand(B, N_FIT), U[:, 0]], -1)
+    prec = torch.cat([prior["std"] ** -2, torch.full((4,), 1 / 1.0**2, dtype=torch.float64, device=X.device)])   # motor start: +-1 N
+    residual = lambda q: (one_step_miss(complete(q[:, :N_FIT]), q[:, N_FIT:], X, U) / prior["sigma"]).flatten(1)
+    cost = lambda q, r: (r**2).sum(-1) + ((q - mean) ** 2 * prec).sum(-1)
+    q, lam = mean.clone(), torch.full((B,), 1e-3, dtype=torch.float64, device=X.device)
+    r = residual(q)
+    c = cost(q, r)
+    for _ in range(iters):
+        cols = []
+        for j in range(n):
+            d = torch.zeros(n, dtype=torch.float64, device=X.device)
+            d[j] = h
+            cols.append((residual(q + d) - residual(q - d)) / (2 * h))
+        Jac = torch.stack(cols, -1)
+        A = Jac.transpose(1, 2) @ Jac + torch.diag(prec)
+        g = (Jac.transpose(1, 2) @ r[..., None])[..., 0] + prec * (q - mean)
+        step = torch.linalg.solve(A + torch.diag_embed(lam[:, None] * A.diagonal(dim1=1, dim2=2)), g)
+        q_new = q - step.clamp(-1, 1)
+        r_new = residual(q_new)
+        c_new = cost(q_new, r_new)
+        better = c_new < c                                                             # NaN counts as worse
+        q, r, c = torch.where(better[:, None], q_new, q), torch.where(better[:, None], r_new, r), torch.where(better, c_new, c)
+        lam = torch.where(better, lam / 5, lam * 10)
+    L = complete(q[:, :N_FIT])
+    return L, motor_history(q[:, N_FIT:], U, L[:, 7:8])[:, -1]
+
+
+@torch.no_grad()
+def physics_rollout(L, s, x, U):
+    out = []
+    for k in range(U.shape[1]):
+        x, s = advance(x, s, U[:, k], L, DT, 5)
+        out.append(x)
+    return torch.stack(out, 1)
+
+
+def physics_methods(data, prior):
+    """{name: function(X, U, flight ids, first steps) -> predicted states}."""
+    def nominal(X, U, f, k):
+        L = nominal_lumped(len(X), X.device).double()
+        s = motor_history(U[:, 0].double(), U[:, :H - 1].double(), L[:, 7:8])[:, -1]
+        return physics_rollout(L, s, X[:, H - 1].double(), U[:, H - 1:].double())
+    def fitted(X, U, f, k):
+        L, s = fit_physics(X[:, :H], U[:, :H - 1], prior)
+        return physics_rollout(L, s, X[:, H - 1].double(), U[:, H - 1:].double())
+    def oracle(X, U, f, k):
+        return physics_rollout(data["L"][f].double(), data["S"][f, k + H - 1].double(), X[:, H - 1].double(), U[:, H - 1:].double())
+    return {"Nominal physics": nominal, "Fitted physics": fitted, "True parameters": oracle}
+
+# %% [markdown]
+# ## 7. The open-loop test
+#
+# Each model sees 0.5 s of real flight, then predicts the next 3 s from the actions alone. Errors are position distance
+# and rotation angle, as in Eq. 31 to 34. Ranges are 95% intervals from resampling whole vehicles, because flights of the
+# same vehicle are not independent.
+
+# %%
+ORDER = ["SkyJEPA", "Direct + physics probe", "Predictive", "Nominal physics", "Fitted physics", "True parameters"]
+
+
+def pose_errors(pred, truth):
+    """Position error (m) and rotation angle (deg), each (B, steps). The angle uses atan2, so small angles stay accurate."""
+    pred, truth = pred.double(), truth.double()
+    P, Q = (z[..., 6:15].unflatten(-1, (3, 3)) for z in (pred, truth))
+    E = Q @ P.transpose(-1, -2)                                                        # R_true^T R_pred
+    sin = 0.5 * torch.stack([E[..., 2, 1] - E[..., 1, 2], E[..., 0, 2] - E[..., 2, 0], E[..., 1, 0] - E[..., 0, 1]], -1).norm(dim=-1)
+    cos = 0.5 * (E.diagonal(dim1=-2, dim2=-1).sum(-1) - 1)
+    return (pred[..., :3] - truth[..., :3]).norm(dim=-1), torch.rad2deg(torch.atan2(sin, cos))
+
+
+def nearest_rotation(x):
+    """Replace R by the nearest rotation. Only the Predictive model needs it."""
+    U, _, V = torch.linalg.svd(x[..., 6:15].double().nan_to_num(0, 0, 0).unflatten(-1, (3, 3)))
+    d = torch.ones(*U.shape[:-1], dtype=U.dtype, device=U.device)
+    d[..., -1] = torch.linalg.det(U @ V)
+    return torch.cat([x[..., :6].double(), ((U * d[..., None, :]) @ V).flatten(-2), x[..., 15:].double()], -1)
+
+
+@torch.no_grad()
+def evaluate(models, data, split="val", starts=3, chunk=1000):
+    """{name: (position errors, rotation errors)}, each (windows, 60), and the vehicle of every window."""
+    device = data["X"].device
+    ids = data["split"][split].to(device)
+    first = torch.linspace(0, data["X"].shape[1] - (H + HORIZON), starts).round().long().to(device)
+    f, k = ids.repeat_interleave(starts), first.repeat(len(ids))
+    methods = {**{n: (lambda X, U, f, k, m=m: m(X, U)) for n, m in models.items()}, **physics_methods(data, fit_prior(data))}
+    out = {}
+    for name in [n for n in ORDER if n in methods]:
+        parts = []
+        for fi, ki in zip(f.split(chunk), k.split(chunk)):
+            X, U = batch_of(data, fi, ki, HORIZON)
+            seen = X.clone()
+            seen[:, H:] = float("nan")                                                 # the future is hidden from every method
+            pred = methods[name](seen, U, fi, ki)
+            bad = ~torch.isfinite(pred).all(-1)
+            pos, ang = pose_errors(nearest_rotation(pred) if name == "Predictive" else pred, X[:, H:])
+            parts.append((pos.masked_fill(bad, float("inf")).cpu(), ang.masked_fill(bad, 180.0).cpu()))
+        out[name] = tuple(torch.cat(z) for z in zip(*parts))
+    return out, data["dom"][f.cpu()]
+
+
+def rmse(e):
+    return e.pow(2).mean().sqrt().item()
+
+
+def bootstrap(e, dom, other=None, n=1000, seed=0):
+    """95% interval of the RMSE, or of RMSE(e) / RMSE(other) on the same windows, resampling whole vehicles."""
+    gen = torch.Generator().manual_seed(seed)
+    _, g = dom.unique(return_inverse=True)
+    m = int(g.max()) + 1
+    add = lambda v: torch.zeros(m, dtype=torch.float64).index_add_(0, g, v.double())
+    pick = torch.randint(m, (n, m), generator=gen)
+    a, c = add(e**2)[pick].sum(1), add(torch.ones_like(e))[pick].sum(1)
+    stat = (a / c).sqrt() if other is None else (a / add(other**2)[pick].sum(1)).sqrt()
+    return stat.quantile(torch.tensor([0.025, 0.975], dtype=torch.float64)).tolist()
+
+
+def table(results, dom, seconds=(1, 2, 3)):
+    """Markdown table of RMSE, with 95% intervals for position."""
+    rows = ["| model | " + " | ".join(f"position, {s} s (m)" for s in seconds) + " | " + " | ".join(f"rotation, {s} s (deg)" for s in seconds) + " | failed |",
+            "| --- |" + " --- |" * (2 * len(seconds) + 1)]
+    for name in [n for n in ORDER if n in results]:
+        pos, ang = results[name]
+        cells = []
+        for s in seconds:
+            e = pos[:, round(s / DT) - 1]
+            lo, hi = bootstrap(e, dom)
+            cells.append(f"{rmse(e):.3g} ({lo:.3g} to {hi:.3g})")
+        cells += [f"{rmse(ang[:, round(s / DT) - 1]):.3g}" for s in seconds]
+        rows.append(f"| {name} | " + " | ".join(cells) + f" | {int(torch.isinf(pos[:, -1]).sum())} of {len(pos)} |")
+    return "\n".join(rows)
+
+
+def comparisons(results, dom, pairs=(("SkyJEPA", "Direct + physics probe"), ("SkyJEPA", "Predictive"), ("SkyJEPA", "Fitted physics")), seconds=2):
+    """Ratios of position RMSE on the same windows. Below 1 means the first model is better."""
+    out = []
+    for a, b in pairs:
+        ea, eb = (results[n][0][:, round(seconds / DT) - 1] for n in (a, b))
+        lo, hi = bootstrap(ea, dom, eb)
+        verdict = f"{a} is better" if hi < 1 else f"{b} is better" if lo > 1 else "no clear difference"
+        out.append(f"{a} / {b}, position error at {seconds} s: {rmse(ea) / rmse(eb):.3g} (95% interval {lo:.3g} to {hi:.3g}): {verdict}, for this training seed")
+    return "\n".join(out)
+
+
+STYLE = {"SkyJEPA": ("#257de0", "-"), "Direct + physics probe": ("#f47230", "-"), "Predictive": ("#00b894", "-"), "Fitted physics": ("#f2a600", "-"),
+         "Nominal physics": ("#666666", (0, (6, 4))), "True parameters": ("#666666", (0, (1, 2)))}
+
+
+def plot(results, title, path):
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.6), sharex=True)
+    t = DT * torch.arange(1, HORIZON + 1)
+    for ax, i, unit in ((axes[0], 0, "Position error, RMSE (m)"), (axes[1], 1, "Rotation error, RMSE (deg)")):
+        for name in [n for n in ORDER if n in results]:
+            c, ls = STYLE[name]
+            ax.plot(t, results[name][i].pow(2).mean(0).sqrt(), color=c, ls=ls, lw=2, label=name, solid_capstyle="round")
+        ax.set(xlabel="Seconds ahead", title=unit, yscale="log", xlim=(0, 3))
+        ax.grid(axis="y", color="#e6e6e6", lw=1)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+    fig.suptitle(title)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=6, frameon=False, fontsize=9)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.savefig(path, dpi=140)
+    return fig
+
+# %% [markdown]
+# ## Run it
+#
+# Results use the **validation** vehicles. Change `SPLIT` to `test` once, at the very end, after every choice is final.
+
+# %% [run]
+RUN = "full"   #@param ["quick", "full"]
+SPLIT = "val"  #@param ["val", "test"]
+SEEDS = 1      #@param {type:"integer"}
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+if RUN == "full" and device == "cpu":
+    raise SystemExit("No GPU found. Choose Runtime > Change runtime type > GPU, or set RUN to quick.")
+cfg, out = PRESETS[RUN], f"results_{RUN}"
+os.makedirs(out, exist_ok=True)
+print(torch.__version__, torch.cuda.get_device_name(0) if device == "cuda" else "CPU")
+
+# %% [run]
+t0 = time.time()
+data = make_data(cfg["domains"], cfg["flights_per_domain"], device=device)
+tr = data["split"]["train"]
+speed = data["X"][tr][..., 3:6].norm(dim=-1)
+print(f"{len(data['X']):,} flights in {time.time() - t0:.0f} s; {data['dropped']} dropped; flights per split:", {k: len(v) for k, v in data["split"].items()})
+print(f"speed: median {speed.median():.1f}, max {speed.max():.1f} m/s; mean tracking error: median {data['miss'][tr].median():.2f} m")
+
+# %% [run]
+runs = {}
+for seed in range(SEEDS):
+    print(f"seed {seed}")
+    models, curves, health = train_all(data, cfg, seed)
+    if seed == 0:
+        size = lambda m: sum(p.numel() for p in m.parameters())
+        print("  parameters:", {"SkyJEPA world model": size(models["SkyJEPA"].world), "probe": size(models["SkyJEPA"].probe), **{n: size(m) for n, m in models.items()}})
+    results, dom = evaluate(models, data, SPLIT, cfg["eval_starts"])
+    runs[seed] = dict(curves=curves, health=health, rmse={n: dict(position=e[0].pow(2).mean(0).sqrt().tolist(), rotation=e[1].pow(2).mean(0).sqrt().tolist()) for n, e in results.items()})
+    torch.save({n: m.state_dict() for n, m in models.items()}, f"{out}/models_seed{seed}.pt")
+    label = f"{RUN} run, {SPLIT} vehicles, seed {seed}" + (" (a check that the code runs; not a result)" if RUN == "quick" else "")
+    print(f"\n{label}\n{table(results, dom)}\n\n{comparisons(results, dom)}\n")
+    plot(results, label, f"{out}/errors_seed{seed}.png")
+json.dump(dict(run=RUN, split=SPLIT, config=cfg, dropped=data["dropped"], torch=torch.__version__, device=device, seeds=runs), open(f"{out}/results.json", "w"))
+
+# %% [run]
+if SEEDS > 1:
+    print("| model | " + " | ".join(f"position, {s} s (m)" for s in (1, 2, 3)) + " |\n| --- | --- | --- | --- |")
+    for n in ORDER:
+        v = torch.tensor([r["rmse"][n]["position"] for r in runs.values()], dtype=torch.float64)
+        print(f"| {n} | " + " | ".join(f"{v[:, k].mean():.3g} ± {v[:, k].std():.2g}" for k in (19, 39, 59)) + " |")
+else:
+    print("One seed only. Set SEEDS to 5 before drawing conclusions about which learned model is better.")
+
+# %% [markdown]
+# ## Reading the results
+#
+# - **Do not compare these numbers with the paper's Table III.** The simulated flights differ, and the paper does not state
+#   the horizon or test data behind that table.
+# - **The interval covers the choice of vehicles, not the training seed.** Use several seeds before saying that one learned
+#   model beats another.
+# - **Everything here is simulated and noise-free.** It says nothing yet about real flights.
+#
+# ## Next
+#
+# 1. Control with MPPI, against the same fair baselines.
+# 2. Sensor noise, wind and payload that change in flight.
+# 3. Published real flight data.
