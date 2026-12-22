@@ -29,8 +29,9 @@
 # 3. **A split by vehicle.** No test vehicle appears in training. The paper does not say how it split its data.
 # 4. **Uncertainty** on every comparison, resampled over whole vehicles.
 #
-# **How to run:** Runtime → Change runtime type → GPU, then Runtime → Run all. `quick` only checks that everything
-# works, and its numbers mean nothing. `full` uses the paper's data size and training length.
+# **How to run:** Runtime → Change runtime type → GPU, then Runtime → Run all, and allow access to Google Drive.
+# The notebook first checks itself on a tiny example. When it prints **READY FOR THE NIGHT**, you can leave it.
+# Keep the tab open and the computer awake. If Colab disconnects, choose Run all again: it continues from its last save.
 
 # %% [markdown]
 # ## Choices the paper does not settle
@@ -42,7 +43,7 @@
 # | TCN kernel size, latent size | not stated; "about 9K" parameters in total | kernel 5 and latent size 16, which give 9,104 |
 # | Output of the state encoder | not stated | a final linear layer: a TCN ends in ReLU, and values that are never negative cannot match a Gaussian |
 # | SIGReg scale | Eq. 10 to 12 have no batch-size factor | multiplied by 2,048, the paper's batch size, as in the [authors' LeJEPA code](https://github.com/rbalestr-lab/lejepa), which has the same 17 knots and weight 0.02. In our short trials the latents collapsed at factors of 1, 64 and 256, and did not at 1,024 and 2,048 |
-# | Random projections | not stated | 256, as in that code |
+# | Random projections | number not stated; "not highly sensitive" to it | 64, redrawn every update, for speed. That code uses 256 |
 # | Probe network and schedule | not stated | 3-layer MLP, width 64; Adam, 1e-3 to 1e-5 |
 # | Which latent drives which step | Eq. 14 to 16 mix two index conventions | the latent predicted for step k+1 drives the move from k to k+1 |
 # | Recorded action | "motor forces" | the commanded force, before motor lag and the unknown thrust coefficient |
@@ -283,9 +284,11 @@ def windows_of(seq, length):
 
 
 class Backbone(nn.Module):
-    """The two encoders and the GRU cell, shared by every learned model here."""
-    def __init__(self, stats, latent=16):
+    """The two encoders and the GRU cell, shared by every learned model here.
+    relative=True measures position from the last state of each window, so the encoder never sees where in the world it is."""
+    def __init__(self, stats, latent=16, relative=False):
         super().__init__()
+        self.relative = relative
         for k, v in stats.items():
             self.register_buffer(k, v)
         self.enc_x, self.enc_u = TCN(18, [8, 8, 16]), TCN(4, [4, 4, 8])
@@ -293,6 +296,8 @@ class Backbone(nn.Module):
 
     def encode_x(self, X):
         w = windows_of((X - self.x_mean) / self.x_std, H)
+        if self.relative:
+            w = torch.cat([(w[:, :, :3] - w[:, :, :3, -1:]) * (self.x_std[:3] / self.rel_std)[:, None], w[:, :, 3:]], 2)
         return self.to_latent(self.enc_x(w.flatten(0, 1))).unflatten(0, w.shape[:2])
 
     def encode_u(self, U):
@@ -302,8 +307,8 @@ class Backbone(nn.Module):
 
 class WorldModel(Backbone):
     """Stage 1. X (B, >= H, 18) are true states, U (B, H - 1 + K, 4) the actions up to the last predicted move."""
-    def __init__(self, stats, latent=16):
-        super().__init__(stats, latent)
+    def __init__(self, stats, latent=16, relative=False):
+        super().__init__(stats, latent, relative)
         self.head = nn.Linear(24, latent)
 
     def rollout(self, X, U):
@@ -316,7 +321,7 @@ class WorldModel(Backbone):
         return torch.stack(out, 1)                                  # predicted latents of steps 1 .. K
 
 
-def sigreg(S, gen, projections=256, knots=17, scale=2048):
+def sigreg(S, gen, projections=64, knots=17, scale=2048):
     """SIGReg on latents S (B, K, D), one test per rollout step, averaged. Follows the LeJEPA reference code,
     with its batch-size factor fixed at the paper's 2,048 so that a small trial batch behaves the same."""
     t = torch.linspace(0, 3, knots, device=S.device)
@@ -391,17 +396,17 @@ class SkyJEPA(nn.Module):
 
 # %%
 class DirectPI(nn.Module):
-    def __init__(self, stats):
+    def __init__(self, stats, relative=False):
         super().__init__()
-        self.world, self.probe = WorldModel(stats), Probe(stats)
+        self.world, self.probe = WorldModel(stats, relative=relative), Probe(stats)
 
     def forward(self, X, U):
         return self.probe.integrate(self.world.rollout(X, U), X[:, H - 1], U[:, H - 1:])
 
 
 class Predictive(Backbone):
-    def __init__(self, stats):
-        super().__init__(stats)
+    def __init__(self, stats, relative=False):
+        super().__init__(stats, relative=relative)
         self.head = nn.Linear(24, 18)
 
     def forward(self, X, U):
@@ -434,7 +439,7 @@ def statistics(data):
     d = X[:, 1:] - X[:, :-1]
     acc = d[..., 3:6] / DT - U.sum(-1, keepdim=True) / M_NOM * X[:, :-1, 12:15] + torch.tensor([0, 0, G], device=X.device)
     flat = lambda z: z.flatten(0, 1)
-    return dict(x_mean=flat(X).mean(0), x_std=flat(X).std(0), u_mean=flat(U).mean(0), u_std=flat(U).std(0), dx_std=flat(d).std(0),
+    return dict(x_mean=flat(X).mean(0), x_std=flat(X).std(0), u_mean=flat(U).mean(0), u_std=flat(U).std(0), dx_std=flat(d).std(0), rel_std=flat(X[:, H - 1:, :3] - X[:, :1 - H, :3]).std(0),
                 dv_scale=flat(acc).std(0), K_scale=flat(d[..., 15:18] / DT).std(0) / flat(U - U.mean(-1, keepdim=True)).std())
 
 
@@ -462,14 +467,34 @@ def jepa_loss(model, X, U, gen, lam=0.02, scale=2048):
     return fit + lam * sigreg(pred, gen, scale=scale), fit
 
 
-def train(params, loss_fn, data, steps, batch, lr_of, seed, name):
-    """Adam on random windows of the training flights. Raises if the loss stops being finite."""
+def save_file(obj, path):
+    """Write to a temporary name, then rename, so a cut during the save cannot spoil the old file."""
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def train(params, loss_fn, data, steps, batch, lr_of, seed, name, ckpt=None, save_every=300, log=print):
+    """Adam on random windows of the training flights. Raises if the loss stops being finite.
+    With a ckpt path, saves every save_every seconds and at the end, and continues from that file if it exists."""
     params = [p for p in params if p.requires_grad]
     device, ids = data["X"].device, data["split"]["train"].to(data["X"].device)
     opt = torch.optim.Adam(params, lr=1e-3, weight_decay=1e-5)
     gen = torch.Generator(device).manual_seed(1000 + seed)
-    n_start, t0, curve, total = data["X"].shape[1] - (H + T) + 1, time.time(), [], 0.0
-    for k in range(steps):
+    start, curve, total, every = 0, [], torch.zeros((), device=device), max(1, steps // 10)
+    if ckpt and os.path.exists(ckpt):
+        old = torch.load(ckpt, map_location="cpu", weights_only=True)
+        with torch.no_grad():
+            for p, v in zip(params, old["params"], strict=True):
+                p.copy_(v)
+        start, curve = old["done"], old["curve"]
+        if start < steps:
+            opt.load_state_dict(old["opt"])
+            gen.set_state(old["gen"])
+            total = old["total"].to(device)
+        log(f"  {name}: continues from update {start}/{steps}")
+    n_start, t0 = data["X"].shape[1] - (H + T) + 1, time.time()
+    last = t0
+    for k in range(start, steps):
         for g in opt.param_groups:
             g["lr"] = lr_of(k)
         f = ids[torch.randint(len(ids), (batch,), generator=gen, device=device)]
@@ -479,13 +504,19 @@ def train(params, loss_fn, data, steps, batch, lr_of, seed, name):
         nn.utils.clip_grad_norm_(params, 0.5)
         opt.step()
         total = total + loss.detach()
-        if (k + 1) % max(1, steps // 10) == 0:
-            curve.append((k + 1, (total / max(1, steps // 10)).item()))
-            total = 0.0
+        done = k + 1
+        if done % every == 0:
+            curve.append((done, (total / every).item()))
+            total = torch.zeros((), device=device)
             if not math.isfinite(curve[-1][1]):
-                raise RuntimeError(f"{name}: loss is not finite at update {k + 1}")
-            left = (time.time() - t0) / (k + 1) * (steps - k - 1)
-            print(f"  {name}: update {k + 1:6d}/{steps}  loss {curve[-1][1]:.4g}  about {left / 60:.1f} min left")
+                raise RuntimeError(f"{name}: loss is not finite at update {done}")
+            log(f"  {name}: update {done:6d}/{steps}  loss {curve[-1][1]:.4g}  about {(time.time() - t0) / (done - start) * (steps - done) / 60:.1f} min left")
+        if ckpt and (done == steps or time.time() - last >= save_every):
+            state = dict(done=done, params=[p.detach().cpu() for p in params], curve=curve)
+            if done < steps:
+                state.update(opt=opt.state_dict(), gen=gen.get_state(), total=total.cpu())
+            save_file(state, ckpt)
+            last = time.time()
     return curve
 
 
@@ -503,28 +534,34 @@ def latent_health(model, data, split="val", n=2000):
                 unexplained=(((s - target) ** 2).sum() / ((target - target.mean(0)) ** 2).sum()).item())
 
 
-def train_all(data, cfg, seed=0):
-    """The three learned models from one seed."""
+def train_all(data, cfg, seed=0, folder=None, relative=False, lam=0.02, scale=2048, only_sky=False, log=print):
+    """The learned models of one run: {name: model}, training curves, latent check. Saves each stage in folder, if given."""
     device, stats = data["X"].device, statistics(data)
     steps = cfg["warmup"] + cfg["cosine"]
     lr = lambda k: lr_schedule(k, cfg["warmup"], cfg["cosine"])
+    ckpt = lambda stage: f"{folder}/{stage}.pt" if folder else None
     torch.manual_seed(seed)
-    world = WorldModel(stats).to(device)
-    direct, predictive = DirectPI(stats).to(device), Predictive(stats).to(device)
-    curves = {"world model": train(world.parameters(), lambda X, U, g: jepa_loss(world, X, U, g)[0], data, steps, cfg["batch"], lr, seed, "SkyJEPA stage 1")}
+    world = WorldModel(stats, relative=relative).to(device)
+    direct, predictive = DirectPI(stats, relative).to(device), Predictive(stats, relative).to(device)
+    curves = {"world model": train(world.parameters(), lambda X, U, g: jepa_loss(world, X, U, g, lam, scale)[0], data, steps, cfg["batch"], lr, seed,
+                                   "SkyJEPA stage 1", ckpt("world"), log=log)}
     health = latent_health(world, data)
-    print("  latent check:", {k: round(v, 3) for k, v in health.items()})
+    log("  latent check: " + ", ".join(f"{k} {v:.3f}" for k, v in health.items()))
     if health["std_mean"] < 0.1 or health["effective_rank"] < 2:
-        print("  WARNING: the latents have collapsed. Do not read SkyJEPA's numbers below as a fair test of the method.")
+        log("  WARNING: the latents have collapsed. Do not read SkyJEPA's numbers below as a fair test of the method.")
     elif health["effective_rank"] < 8:
-        print("  NOTE: the latents use fewer than half of their 16 dimensions, so stage 1 may be under-trained or partly collapsed.")
-    sky = SkyJEPA(world, stats).to(device)
-    n = cfg["probe_steps"]
+        log("  NOTE: the latents use fewer than half of their 16 dimensions, so stage 1 may be under-trained or partly collapsed.")
+    torch.manual_seed(10_000 + seed)                                                    # so a resumed run starts its probe from the same weights
+    sky, n = SkyJEPA(world, stats).to(device), cfg["probe_steps"]
     curves["probe"] = train(sky.probe.parameters(), lambda X, U, g: state_loss(sky(X, U), X), data, n, cfg["batch"],
-                            lambda k: 1e-5 + 0.5 * (1e-3 - 1e-5) * (1 + math.cos(math.pi * k / n)), seed, "SkyJEPA stage 2 (probe)")
-    for name, m in (("Direct + physics probe", direct), ("Predictive", predictive)):
-        curves[name] = train(m.parameters(), lambda X, U, g, m=m: state_loss(m(X, U), X), data, steps, cfg["batch"], lr, seed, name)
-    return {"SkyJEPA": sky, "Direct + physics probe": direct, "Predictive": predictive}, curves, health
+                            lambda k: 1e-5 + 0.5 * (1e-3 - 1e-5) * (1 + math.cos(math.pi * k / n)), seed, "SkyJEPA stage 2 (probe)", ckpt("probe"), log=log)
+    models = {"SkyJEPA": sky}
+    if not only_sky:
+        for name, m in (("Direct + physics probe", direct), ("Predictive", predictive)):
+            curves[name] = train(m.parameters(), lambda X, U, g, m=m: state_loss(m(X, U), X), data, steps, cfg["batch"], lr, seed, name,
+                                 ckpt(name.split()[0].lower()), log=log)
+            models[name] = m
+    return models, curves, health
 
 # %% [markdown]
 # ## 6. Physics with no training
@@ -667,13 +704,13 @@ def nearest_rotation(x):
 
 
 @torch.no_grad()
-def evaluate(models, data, split="val", starts=3, chunk=1000):
+def evaluate(models, data, split="val", starts=3, chunk=1000, physics=True):
     """{name: (position errors, rotation errors)}, each (windows, 60), and the vehicle of every window."""
     device = data["X"].device
     ids = data["split"][split].to(device)
     first = torch.linspace(0, data["X"].shape[1] - (H + HORIZON), starts).round().long().to(device)
     f, k = ids.repeat_interleave(starts), first.repeat(len(ids))
-    methods = {**{n: (lambda X, U, f, k, m=m: m(X, U)) for n, m in models.items()}, **physics_methods(data, fit_prior(data))}
+    methods = {**{n: (lambda X, U, f, k, m=m: m(X, U)) for n, m in models.items()}, **(physics_methods(data, fit_prior(data)) if physics else {})}
     out = {}
     for name in [n for n in ORDER if n in methods]:
         parts = []
@@ -724,7 +761,7 @@ def table(results, dom, seconds=(1, 2, 3)):
 def comparisons(results, dom, pairs=(("SkyJEPA", "Direct + physics probe"), ("SkyJEPA", "Predictive"), ("SkyJEPA", "Fitted physics")), seconds=2):
     """Ratios of position RMSE on the same windows. Below 1 means the first model is better."""
     out = []
-    for a, b in pairs:
+    for a, b in [p for p in pairs if p[0] in results and p[1] in results]:
         ea, eb = (results[n][0][:, round(seconds / DT) - 1] for n in (a, b))
         lo, hi = bootstrap(ea, dom, eb)
         verdict = f"{a} is better" if hi < 1 else f"{b} is better" if lo > 1 else "no clear difference"
@@ -756,62 +793,167 @@ def plot(results, title, path):
     return fig
 
 # %% [markdown]
+# ## 8. The list of experiments
+#
+# Fixed on 21 December 2026, before any full-size run. The list goes from most to least important, so the results are
+# useful wherever the session ends.
+#
+# | Variant | Question |
+# | --- | --- |
+# | `paper` | The paper's settings. Does SkyJEPA beat the same network without JEPA, and fitted physics? |
+# | `relative position` | Does it help if the encoder does not see its place in the world? All three learned models change. |
+# | `SIGReg as printed` | Does the paper's equation, without the batch-size factor, collapse at full size too? SkyJEPA only. |
+# | `stronger SIGReg` | Does a weight of 0.1 instead of 0.02 make better use of the latent dimensions? SkyJEPA only. |
+
+# %%
+VARIANTS = {"paper": {}, "relative position": dict(relative=True), "SIGReg as printed": dict(scale=1, only_sky=True), "stronger SIGReg": dict(lam=0.1, only_sky=True)}
+QUEUE = [("paper", 0), ("relative position", 0), ("SIGReg as printed", 0), ("stronger SIGReg", 0),
+         ("paper", 1), ("paper", 2), ("relative position", 1), ("relative position", 2), ("stronger SIGReg", 1), ("stronger SIGReg", 2),
+         ("paper", 3), ("paper", 4), ("relative position", 3), ("relative position", 4)]
+MARKS = (1, 2, 3)      # seconds ahead that the tables report
+
+
+def make_log(folder):
+    def log(text):
+        line = time.strftime("%Y-%m-%d %H:%M:%S  ", time.gmtime()) + text              # UTC
+        print(line, flush=True)
+        with open(f"{folder}/log.txt", "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    return log
+
+
+def numbers(results):
+    """What is kept of every method: the RMSE at each of the 60 steps, and how many rollouts failed."""
+    return {n: dict(position=p.pow(2).mean(0).sqrt().tolist(), rotation=r.pow(2).mean(0).sqrt().tolist(), failed=int(torch.isinf(p[:, -1]).sum()), windows=len(p))
+            for n, (p, r) in results.items()}
+
+
+def run_one(variant, seed, data, cfg, split, physics, out, log):
+    """Train and test one entry of the list, or skip it if its result file exists. physics: (results, vehicles) of the untrained methods."""
+    folder = f"{out}/{variant.replace(' ', '_')}_s{seed}"
+    if os.path.exists(f"{folder}/result.json"):
+        log(f"{variant}, seed {seed}: already done")
+        return
+    os.makedirs(folder, exist_ok=True)
+    log(f"{variant}, seed {seed}: start")
+    t0 = time.time()
+    models, curves, health = train_all(data, cfg, seed, folder, log=log, **VARIANTS[variant])
+    learned, dom = evaluate(models, data, split, cfg["eval_starts"], physics=False)
+    results = {**learned, **physics[0]}
+    assert torch.equal(dom, physics[1])
+    steps = [round(s / DT) - 1 for s in MARKS]
+    save_file({"vehicle": dom, **{n: torch.stack([p[:, steps], r[:, steps]]) for n, (p, r) in results.items()}}, f"{folder}/window_errors.pt")
+    title = f"{variant}, seed {seed}, {split} vehicles"
+    log(f"{title}\n{table(results, dom, MARKS)}\n\n{comparisons(results, dom)}")
+    import matplotlib.pyplot as plt
+    plt.close(plot(results, title, f"{folder}/errors.png"))
+    info = dict(variant=variant, seed=seed, split=split, config=cfg, health=health, curves=curves, results=numbers(results), minutes=(time.time() - t0) / 60,
+                device=torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU", torch=torch.__version__)
+    with open(f"{folder}/result.tmp", "w") as fh:
+        json.dump(info, fh)
+    os.replace(f"{folder}/result.tmp", f"{folder}/result.json")
+    log(f"{variant}, seed {seed}: done in {info['minutes']:.0f} min of this session")
+
+
+def summary(out):
+    """Markdown table over all finished runs: mean over seeds, with the sample standard deviation when there are at least two."""
+    runs = []
+    for d in sorted(os.listdir(out)):
+        if os.path.exists(f"{out}/{d}/result.json"):
+            with open(f"{out}/{d}/result.json") as fh:
+                runs.append(json.load(fh))
+    rows = ["| variant | model | seeds | " + " | ".join(f"position, {s} s (m)" for s in MARKS) + " | rotation, 2 s (deg) | latent spread | effective rank |",
+            "| --- |" + " --- |" * (len(MARKS) + 5)]
+
+    def cell(v):
+        v = torch.tensor(v, dtype=torch.float64)
+        return f"{v.mean():.3g}" + (f" ± {v.std():.2g}" if len(v) > 1 else "")
+
+    at = lambda r, n, key, s: r["results"][n][key][round(s / DT) - 1]
+    for variant in VARIANTS:
+        for n in ORDER[:3]:
+            rs = [r for r in runs if r["variant"] == variant and n in r["results"]]
+            if rs:
+                latent = [cell([r["health"][k] for r in rs]) for k in ("std_mean", "effective_rank")] if n == "SkyJEPA" else ["", ""]
+                cells = [cell([at(r, n, "position", s) for r in rs]) for s in MARKS] + [cell([at(r, n, "rotation", 2) for r in rs])] + latent
+                rows.append(f"| {variant} | {n} | {len(rs)} | " + " | ".join(cells) + " |")
+    if runs:
+        for n in ORDER[3:]:
+            cells = [f"{at(runs[0], n, 'position', s):.3g}" for s in MARKS] + [f"{at(runs[0], n, 'rotation', 2):.3g}", "", ""]
+            rows.append(f"| no training | {n} | | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+def run_queue(queue, cfg, split, out, device, attempts=2):
+    """Make the flights, test the untrained methods once, then work through the list. One failed entry does not stop the rest."""
+    os.makedirs(out, exist_ok=True)
+    log, t0 = make_log(out), time.time()
+    data = make_data(cfg["domains"], cfg["flights_per_domain"], device=device)
+    v, tr = data["X"][..., 3:6].norm(dim=-1), data["split"]["train"]
+    log(f"{len(data['X'])} flights in {time.time() - t0:.0f} s, {data['dropped']} dropped, per split " + str({k: len(i) for k, i in data["split"].items()})
+        + f"; median speed {v[tr].median():.2f} m/s, median tracking error {data['miss'][tr].median():.2f} m")
+    physics = evaluate({}, data, split, cfg["eval_starts"])
+    log("physics with no training\n" + table(*physics, MARKS))
+    failed = []
+    for variant, seed in queue:
+        for attempt in range(attempts):
+            try:
+                run_one(variant, seed, data, cfg, split, physics, out, log)
+                break
+            except Exception as err:                       # keep the night going; the log keeps the reason
+                log(f"{variant}, seed {seed}: FAILED, attempt {attempt + 1}: {type(err).__name__}: {err}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        else:
+            failed.append((variant, seed))
+        with open(f"{out}/summary.md", "w", encoding="utf-8") as fh:
+            fh.write(summary(out) + "\n")
+    log(f"list finished; failed entries: {failed or 'none'}\n{summary(out)}")
+    return failed
+
+# %% [markdown]
 # ## Run it
 #
-# Results use the **validation** vehicles. Change `SPLIT` to `test` once, at the very end, after every choice is final.
+# Results use the **validation** vehicles. The test vehicles stay untouched until every choice is final.
 
 # %% [run]
-RUN = "full"   #@param ["quick", "full"]
-SPLIT = "val"  #@param ["val", "test"]
-SEEDS = 1      #@param {type:"integer"}
+RUN = "full"           #@param ["quick", "full"]
+SAVE_TO_DRIVE = True   #@param {type:"boolean"}
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 if RUN == "full" and device == "cpu":
-    raise SystemExit("No GPU found. Choose Runtime > Change runtime type > GPU, or set RUN to quick.")
-cfg, out = PRESETS[RUN], f"results_{RUN}"
-os.makedirs(out, exist_ok=True)
+    raise SystemExit("No GPU found. Choose Runtime > Change runtime type > GPU, then Run all.")
 print(torch.__version__, torch.cuda.get_device_name(0) if device == "cuda" else "CPU")
+base = "."
+if SAVE_TO_DRIVE:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    base = "/content/drive/MyDrive"
+OUT = f"{base}/open_skyjepa/{RUN}_v1"
+os.makedirs(OUT, exist_ok=True)
 
 # %% [run]
-t0 = time.time()
-data = make_data(cfg["domains"], cfg["flights_per_domain"], device=device)
-tr = data["split"]["train"]
-speed = data["X"][tr][..., 3:6].norm(dim=-1)
-print(f"{len(data['X']):,} flights in {time.time() - t0:.0f} s; {data['dropped']} dropped; flights per split:", {k: len(v) for k, v in data["split"].items()})
-print(f"speed: median {speed.median():.1f}, max {speed.max():.1f} m/s; mean tracking error: median {data['miss'][tr].median():.2f} m")
+# A tiny run of every variant first, to find any problem while someone is still watching.
+# Its numbers mean nothing, and warnings about collapsed latents are normal here.
+import tempfile
+bad = run_queue([(v, 0) for v in VARIANTS], PRESETS["quick"], "val", tempfile.mkdtemp(), device, attempts=1)
+if bad:
+    raise SystemExit(f"The self-check failed for {bad}. Do not leave this running.")
+print("\n" + "=" * 60 + f"\nREADY FOR THE NIGHT. Results go to {OUT}\n" + "=" * 60)
 
 # %% [run]
-runs = {}
-for seed in range(SEEDS):
-    print(f"seed {seed}")
-    models, curves, health = train_all(data, cfg, seed)
-    if seed == 0:
-        size = lambda m: sum(p.numel() for p in m.parameters())
-        print("  parameters:", {"SkyJEPA world model": size(models["SkyJEPA"].world), "probe": size(models["SkyJEPA"].probe), **{n: size(m) for n, m in models.items()}})
-    results, dom = evaluate(models, data, SPLIT, cfg["eval_starts"])
-    runs[seed] = dict(curves=curves, health=health, rmse={n: dict(position=e[0].pow(2).mean(0).sqrt().tolist(), rotation=e[1].pow(2).mean(0).sqrt().tolist()) for n, e in results.items()})
-    torch.save({n: m.state_dict() for n, m in models.items()}, f"{out}/models_seed{seed}.pt")
-    label = f"{RUN} run, {SPLIT} vehicles, seed {seed}" + (" (a check that the code runs; not a result)" if RUN == "quick" else "")
-    print(f"\n{label}\n{table(results, dom)}\n\n{comparisons(results, dom)}\n")
-    plot(results, label, f"{out}/errors_seed{seed}.png")
-json.dump(dict(run=RUN, split=SPLIT, config=cfg, dropped=data["dropped"], torch=torch.__version__, device=device, seeds=runs), open(f"{out}/results.json", "w"))
-
-# %% [run]
-if SEEDS > 1:
-    print("| model | " + " | ".join(f"position, {s} s (m)" for s in (1, 2, 3)) + " |\n| --- | --- | --- | --- |")
-    for n in ORDER:
-        v = torch.tensor([r["rmse"][n]["position"] for r in runs.values()], dtype=torch.float64)
-        print(f"| {n} | " + " | ".join(f"{v[:, k].mean():.3g} ± {v[:, k].std():.2g}" for k in (19, 39, 59)) + " |")
-else:
-    print("One seed only. Set SEEDS to 5 before drawing conclusions about which learned model is better.")
+if RUN == "full":
+    run_queue(QUEUE, PRESETS["full"], "val", OUT, device)
 
 # %% [markdown]
 # ## Reading the results
 #
 # - **Do not compare these numbers with the paper's Table III.** The simulated flights differ, and the paper does not state
 #   the horizon or test data behind that table.
-# - **The interval covers the choice of vehicles, not the training seed.** Use several seeds before saying that one learned
-#   model beats another.
+# - **An interval covers the choice of vehicles, not the training seed.** Look at the summary over several seeds before
+#   saying that one learned model beats another.
+# - **Variants were compared on the validation vehicles,** so the best one looks slightly better than it is. The final
+#   comparison needs the test vehicles.
 # - **Everything here is simulated and noise-free.** It says nothing yet about real flights.
 #
 # ## Next

@@ -143,7 +143,7 @@ def test_sigreg(nb):
     g = torch.Generator().manual_seed(0)
     S = torch.randn(512, 20, 16, generator=g) * 0.7 + 0.1
     A = torch.randn(16, 256, generator=torch.Generator().manual_seed(5))
-    torch.testing.assert_close(nb.sigreg(S, torch.Generator().manual_seed(5), scale=512), reference_sigreg(S.transpose(0, 1), A / A.norm(dim=0)))
+    torch.testing.assert_close(nb.sigreg(S, torch.Generator().manual_seed(5), projections=256, scale=512), reference_sigreg(S.transpose(0, 1), A / A.norm(dim=0)))
     good, collapsed = nb.sigreg(torch.randn(512, 20, 16, generator=g), g, scale=512), nb.sigreg(torch.zeros(512, 20, 16), g, scale=512)
     assert good < 3 and collapsed > 50 * good
 
@@ -173,6 +173,53 @@ def test_training_moves_what_it_should(nb, data):
     before = [p.clone() for p in fresh.parameters()]
     nb.train(fresh.parameters(), lambda X, U, g: nb.jepa_loss(fresh, X, U, g)[0], data, 3, 16, lr, 0, "world")
     assert all(not torch.equal(a, b) for a, b in zip(before, fresh.parameters()))         # stage 1 trains every weight
+
+
+def test_a_cut_off_stage_ends_as_if_never_cut(nb, data, tmp_path):
+    def go(ckpt, cut=None):
+        torch.manual_seed(0)
+        m = nb.WorldModel(nb.statistics(data))
+
+        def lr(k):
+            if k == cut:
+                raise KeyboardInterrupt
+            return 1e-3 * (k + 1)
+        curve = nb.train(m.parameters(), lambda X, U, g: nb.jepa_loss(m, X, U, g)[0], data, 6, 16, lr, 0, "world", ckpt, save_every=0)
+        return curve, [p.detach().clone() for p in m.parameters()]
+    whole = go(None)
+    path = str(tmp_path / "world.pt")
+    with pytest.raises(KeyboardInterrupt):
+        go(path, cut=4)
+    assert torch.load(path)["done"] == 4
+    for again in (go(path), go(path)):                              # continue, then load the finished stage
+        assert again[0] == whole[0] and all(torch.equal(a, b) for a, b in zip(again[1], whole[1]))
+
+
+def test_relative_position_ignores_the_place_in_the_world(nb, data):
+    X, U = nb.batch_of(data, data["split"]["val"][:3], torch.tensor([0, 20, 40]), 20)
+    moved = X.clone()
+    moved[..., :3] += torch.tensor([30.0, -20.0, 10.0])
+    for relative in (False, True):
+        torch.manual_seed(0)
+        m = nb.DirectPI(nb.statistics(data), relative)
+        gap = (m(moved, U) - m(X, U))[..., :3] - torch.tensor([30.0, -20.0, 10.0])
+        assert (gap.abs().max() < 1e-4) == relative
+
+
+def test_the_list_survives_a_failure_and_skips_finished_entries(nb, tmp_path, monkeypatch, capsys):
+    cfg = dict(domains=20, flights_per_domain=2, warmup=1, cosine=2, probe_steps=2, batch=8, eval_starts=1)
+    real = nb.jepa_loss
+    monkeypatch.setitem(nb.__dict__, "jepa_loss", lambda m, X, U, g, lam, scale: real(m, X, U, g, lam, scale) if scale == 2048 else (torch.tensor(float("nan"), requires_grad=True), None))
+    queue = [("SIGReg as printed", 0), ("stronger SIGReg", 0)]
+    assert nb.run_queue(queue, cfg, "val", str(tmp_path), "cpu", attempts=1) == [("SIGReg as printed", 0)]
+    assert not (tmp_path / "SIGReg_as_printed_s0" / "result.json").exists() and (tmp_path / "stronger_SIGReg_s0" / "result.json").exists()
+    text = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "| stronger SIGReg | SkyJEPA | 1 |" in text and "Fitted physics" in text and "SIGReg as printed" not in text
+    capsys.readouterr()
+    monkeypatch.setitem(nb.__dict__, "jepa_loss", real)
+    assert nb.run_queue(queue, cfg, "val", str(tmp_path), "cpu", attempts=1) == []
+    out = capsys.readouterr().out
+    assert "stronger SIGReg, seed 0: already done" in out and "SIGReg as printed, seed 0: done" in out
 
 
 def test_learning_rate_schedule(nb):
