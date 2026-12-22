@@ -1,4 +1,4 @@
-"""Write open_skyjepa.ipynb from open_skyjepa.py. Run: python notebooks/build.py"""
+"""Write every notebook from the .py file of the same name. Run: python notebooks/build.py"""
 import json
 import pathlib
 import re
@@ -31,5 +31,6 @@ def notebook(text):
 
 
 if __name__ == "__main__":
-    src = (here / "open_skyjepa.py").read_text(encoding="utf-8")
-    (here / "open_skyjepa.ipynb").write_text(json.dumps(notebook(src), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    for name in ("open_skyjepa", "skyjepa_real"):
+        src = (here / f"{name}.py").read_text(encoding="utf-8")
+        (here / f"{name}.ipynb").write_text(json.dumps(notebook(src), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
