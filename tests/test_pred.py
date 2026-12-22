@@ -86,3 +86,21 @@ def test_worker_shares_cover_every_run_exactly_once(smoke):
     for bad in ("2/2", "-1/2", "0/0", "1", "a/b"):
         with pytest.raises(SystemExit, match="worker"):
             pred.share(runs, bad)
+
+
+def test_rollout_errors_on_known_answers():
+    """A model that never moves, against a reference that moves and turns by hand-picked amounts, in two chunks."""
+    class Hold:
+        history = 2
+
+        def step(self, xs, us):
+            return xs[:, -1]
+
+    s = torch.zeros(2, 4, 18)
+    s[:, :, [6, 10, 14]] = 1                                                       # R = I
+    s[0, 2, :3], s[0, 3, 0], s[1, 2, 2], s[1, 3, 1] = torch.tensor([3.0, 4.0, 0.0]), 2.0, -1.0, 3.0
+    s[0, 2, 6:15] = torch.tensor([0.0, 1, 0, -1, 0, 0, 0, 0, 1])                   # 90 degrees about z
+    s[1, 3, [6, 10]] = -1.0                                                        # 180 degrees about z
+    pos, ang = pred.rollout_errors(Hold(), s, torch.zeros(2, 3, 4), 2, "cpu", chunk=1)
+    torch.testing.assert_close(pos, torch.tensor([[5.0, 2.0], [1.0, 3.0]]))
+    torch.testing.assert_close(ang, torch.tensor([[90.0, 0.0], [0.0, 180.0]], dtype=ang.dtype))
