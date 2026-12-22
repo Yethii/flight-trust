@@ -102,20 +102,21 @@ def test_paths_follow_the_papers_kernel_and_their_derivatives(nb):
 
 
 def test_simulated_windows_split_and_truth(nb, sim):
-    N = sim["flight_rows"]
-    train, val = set(sim["group"].tolist()), set(sim["sets"]["val"]["logged"]["group"].tolist())
-    test = set(sim["sets"]["test"]["logged"]["group"].tolist())
-    assert train and val and test and not (train & val or train & test or val & test)
+    N, sets = sim["flight_rows"], sim["sets"]
+    who = {"train": set(sim["group"].tolist()), **{w: set(sets[w]["as flown"]["group"].tolist()) for w in ("check", "val", "test")}}
+    assert all(who.values()) and sum(len(v) for v in who.values()) == len(set().union(*who.values()))        # no vehicle is in two splits
+    assert len(sim["X"]) == len(sim["U"]) == len(sim["S"]) == N * len(sim["L"]) and len(sim["starts"]) == len(sim["L"]) * (N - 29)      # the table holds training flights only
+    known = {round(v, 5) for v in sim["L"][:, 0].tolist()}
+    assert not known & {round(v, 5) for w in ("check", "val", "test") for v in sets[w]["as flown"]["L"][:, 0].tolist()}
     assert (sim["starts"] % N + nb.H + nb.T <= N).all()                                      # no window runs into the next flight
     assert torch.isfinite(nb.batch_of(sim, sim["starts"], nb.T)[1]).all()
-    for name, limit in (("logged", 0.5), ("what if", 1e-3)):
-        w = sim["sets"]["val"][name]
-        close(w["X"][:, :nb.H], sim["sets"]["val"]["logged"]["X"][:, :nb.H])
-        e = nb.score({"True parameters": nb.physics_methods(sim)["True parameters"]}, w, "cpu")["True parameters"]
+    val = sets["val"]
+    for name, limit in (("as flown", 0.5), ("held", 1e-3), ("changed", 1e-3)):
+        close(val[name]["X"][:, :nb.H], val["as flown"]["X"][:, :nb.H])
+        e = nb.score({"True parameters": nb.physics_methods(sim)["True parameters"]}, val[name], "cpu")["True parameters"]
         assert e[0].max() < limit, name                                                    # held commands replay exactly; averaged ones nearly
-    a, b = (sim["sets"]["val"][n]["U"] for n in ("logged", "what if"))
-    close(a[:, :nb.H - 1], b[:, :nb.H - 1])
-    assert 0.4 < (a - b)[:, nb.H - 1:].std() < 0.7
+    close(val["held"]["U"], val["as flown"]["U"])
+    assert 0.15 < (val["changed"]["U"] - val["held"]["U"])[:, nb.H - 1:].std() < 0.21 and torch.equal(val["changed"]["U"][:, :nb.H - 1], val["held"]["U"][:, :nb.H - 1])
 
 
 # ---- real flights: a small file in the dataset's own format, made from known motion ----
@@ -143,7 +144,9 @@ def real_zip(nb, tmp_path_factory):
     vb = nb.body(X.flatten(0, 1), X.flatten(0, 1)[:, 3:6]).view(B, n, 3)
     speed = (f / 1.5).sqrt() * 1000                                                                # front-right, rear-right, rear-left, front-left
     rows = torch.cat([t[None, :, None].expand(B, n, 1), acc[..., 3:], X[..., 15:], q, w, acc[..., :3], vb, X[..., :3], speed[..., [1, 0, 2, 3]], torch.zeros(B, n, 5, dtype=torch.float64)], -1).clone()
-    rows[0, 700:, 0] += 1.0                                                                        # a gap in time
+    others = [i for i, k in enumerate(nb.real_split(names).values()) if k != "train"]
+    rows[others, :, 11:14] *= 3.0                                                                  # used for the force constant only, which must ignore these
+    rows[2, 700:, 0] += 1.0                                                                        # a gap in time, in a training recording
     head = ",".join(nb.COLUMNS + ["dmot 1", "dmot 2", "dmot 3", "dmot 4", "vbat"])
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("processed_data/.merged_2021-01-01-00-00-00_seg_1.csv.swp", "junk")
@@ -174,45 +177,49 @@ def test_real_split(nb):
     s = nb.real_split(names)
     assert [n for n in names if s[n] == "test"] == nb.REAL_TEST and len(set(nb.REAL_TEST)) == 13
     assert s["2021-02-18-13-44-23_seg_1"] == "unused"
-    by = {k: {n.split("_seg_")[0] for n in names if s[n] == k} for k in ("train", "val", "test")}
-    assert len(by["val"]) == 4 and len(by["train"]) == 20 and not (by["train"] & by["val"] or by["train"] & by["test"] or by["val"] & by["test"])
+    by = {k: {n.split("_seg_")[0] for n in names if s[n] == k} for k in ("train", "check", "val", "test")}
+    assert [len(by[k]) for k in ("train", "check", "val", "test")] == [18, 2, 4, 13] and len(set().union(*by.values())) == 37
 
 
 def test_real_flights_are_read_correctly(nb, real):
-    w = real["sets"]["val"]["logged"]
-    assert w["X"].shape[1:] == (50, 18) and torch.isfinite(w["X"]).all() and torch.isfinite(w["U"]).all()
+    w = real["sets"]["val"]["as flown"]
+    assert w["X"].shape[1:] == (50, 18) and real["sets"]["check"]["as flown"]["X"].shape[1:] == (30, 18)
+    assert all(torch.isfinite(s["as flown"][k]).all() for s in real["sets"].values() for k in "XU")
+    who = {"train": set(real["group"].tolist()), **{k: set(s["as flown"]["group"].tolist()) for k, s in real["sets"].items()}}
+    assert [len(who[k]) for k in ("train", "check", "val", "test")] == [6, 1, 1, 13] and len(set().union(*who.values())) == 21
+    assert len(real["X"]) == 12 * 1500                                                      # the table holds training flights only
     X, U = nb.batch_of(real, real["starts"][::97], nb.T)
     assert torch.isfinite(U).all()                                                          # no window crosses a segment's end
-    assert (real["group"] == 0).sum() == (700 - 580) + (800 - 580) + (1500 - 580)           # nor the gap in its first segment: 29 steps are 580 rows
-    close(X[:, 1:, :3], X[:, :-1, :3] + nb.DT * (X[:, 1:, 3:6] + X[:, :-1, 3:6]) / 2, atol=3e-3, rtol=0)        # velocity is in world axes
-    R = X[..., 6:15].unflatten(-1, (3, 3))
-    close(R @ R.transpose(-1, -2), torch.eye(3).expand_as(R), atol=1e-4, rtol=0)
-    assert abs(U.mean() - 1.9) < 0.03                                                       # newtons per motor
-    k = real["starts"][5]
-    f = real["labels"]
-    assert f.shape[1] == 10
-    # the action of a step is the force averaged over that step, in the motor order of MIX: the true equations then replay the flight
-    x = X[:, 0].double()
-    for j in range(10):
-        for _ in range(5):
-            x = nb.rk4(*[lambda y: world_derivative(nb, y, U[:, j].double())] * 3, x, 0.01)
-    close(x[:, :3], X[:, 10, :3].double(), atol=5e-3, rtol=0)
-    close(x[:, 6:15], X[:, 10, 6:15].double(), atol=2e-2, rtol=0)
-    assert k >= 0
+    assert (real["group"] == 1).sum() == (700 - 580) + (800 - 580) + (1500 - 580)           # nor the gap in its first segment: 29 steps are 580 rows
+    for X, U in ((X, U), (w["X"], w["U"])):
+        close(X[:, 1:, :3], X[:, :-1, :3] + nb.DT * (X[:, 1:, 3:6] + X[:, :-1, 3:6]) / 2, atol=3e-3, rtol=0)        # velocity is in world axes
+        R = X[..., 6:15].unflatten(-1, (3, 3))
+        close(R @ R.transpose(-1, -2), torch.eye(3).expand_as(R), atol=1e-4, rtol=0)
+        assert abs(U.mean() - 1.9) < 0.03                                                   # newtons per motor
+        # the action of a step is the force averaged over that step, in the motor order of MIX: the true equations then replay the flight
+        x = X[:, 0].double()
+        for j in range(10):
+            for _ in range(5):
+                x = nb.rk4(*[lambda y: world_derivative(nb, y, U[:, j].double())] * 3, x, 0.01)
+        close(x[:, :3], X[:, 10, :3].double(), atol=5e-3, rtol=0)
+        close(x[:, 6:15], X[:, 10, 6:15].double(), atol=2e-2, rtol=0)
 
 
 def test_regressions_recover_known_physics(nb, real):
-    data = {**real, "sets": None}
-    m = nb.physics_methods(data)
-    w = {k: v for k, v in real["sets"]["val"]["logged"].items() if k != "group"}
+    m = nb.physics_methods({**real, "sets": None})
+    w = {k: v for k, v in real["sets"]["val"]["as flown"].items() if k != "group"}
     truth = w["X"][:, nb.H:]
-    for name in ("Standard physics", "Regression physics", "Regression + recent flight"):
-        assert nb.pose_errors(m[name](w), truth)[0][:, 19].median() < 0.05 * nb.pose_errors(m["Constant velocity"](w), truth)[0][:, 19].median(), name
+    error = {n: nb.pose_errors(f(w), truth)[0][:, 19].median() for n, f in m.items()}
+    assert all(error[n] < 0.05 * error["Constant velocity"] for n in ("Standard physics", "Regression physics", "Regression + recent flight"))
+
+
+def steps_of(real):
+    k = real["starts"][::7]
+    return real["X"][k], real["X"][k + 10], real["X"][k + 20], real["U"][k]
 
 
 def test_recent_flight_correction_removes_a_steady_push(nb, real):
-    x, labels = real["X"][real["label_rows"]], real["labels"]
-    r = nb.Regression(nb.standard_terms, x, labels)
+    r = nb.Regression(nb.standard_terms, *steps_of(real))
     X, U = nb.batch_of(real, real["starts"][::501][:8], nb.T)
     push = torch.tensor([[0.5, -0.3, 0.8, 0.4, -0.2, 0.1]], dtype=torch.float64).expand(8, 6)
     pushed = torch.cat([X[:, :1].double(), r.rollout(X[:, 0], U, push)], 1)
@@ -222,10 +229,10 @@ def test_recent_flight_correction_removes_a_steady_push(nb, real):
 
 
 def test_regression_stays_inside_its_training_range(nb, real):
-    r = nb.Regression(nb.all_terms, real["X"][real["label_rows"]], real["labels"])
+    r = nb.Regression(nb.all_terms, *steps_of(real))
     x = real["X"][:4].double().clone()
     x[:, 3:6] = 1e4
-    assert r.accelerations(x, real["labels"][:4, 6:].double()).abs().max() < 1e3
+    assert r.accelerations(x, real["U"][:4].double()).abs().max() < 1e3
 
 
 # ---- networks ----
@@ -236,7 +243,7 @@ def test_sizes_and_shared_starting_weights(nb, sim):
 
 
 def test_models_cannot_see_the_future(nb, sim):
-    w = sim["sets"]["val"]["logged"]
+    w = sim["sets"]["val"]["as flown"]
     X, U = w["X"][:4, :30].clone(), w["U"][:4, :29]
     X[:, nb.H:] = float("nan")
     U2 = U.clone()
@@ -251,7 +258,7 @@ def test_models_cannot_see_the_future(nb, sim):
 
 
 def test_position_origin_does_not_matter(nb, sim):
-    w, shift = sim["sets"]["val"]["logged"], torch.tensor([30.0, -20.0, 10.0])
+    w, shift = sim["sets"]["val"]["as flown"], torch.tensor([30.0, -20.0, 10.0])
     X, U = w["X"][:3, :30], w["U"][:3, :29]
     moved = torch.cat([X[..., :3] + shift, X[..., 3:]], -1)
     for m in (nb.Probed(sim["stats"][1.0], False), nb.Predictive(sim["stats"][1.0])):
@@ -259,13 +266,17 @@ def test_position_origin_does_not_matter(nb, sim):
 
 
 def test_integrator(nb):
-    g = torch.Generator().manual_seed(0)
+    g, down = torch.Generator().manual_seed(0), torch.tensor([0, 0, 9.81])
     x, u, dv, K = states(5, g), torch.rand(5, 4, generator=g).double() * 5, torch.randn(5, 3, generator=g).double(), torch.randn(5, 3, 4, generator=g).double()
-    y, R = nb.euler_step(x, u, dv, K, 0.8), quad.rotation(x)
-    close(y[:, :3], x[:, :3] + 0.05 * x[:, 3:6])
-    close(y[:, 3:6], x[:, 3:6] + 0.05 * (u.sum(1, keepdim=True) / 0.8 * R[:, :, 2] + dv - torch.tensor([0, 0, 9.81])))
-    close(quad.rotation(y), R @ torch.linalg.matrix_exp(0.05 * quad.hat(x[:, 15:])))
-    close(y[:, 15:], x[:, 15:] + 0.05 * torch.einsum("bij,bj->bi", K, u))
+    R, acc, dw = quad.rotation(x), None, torch.einsum("bij,bj->bi", K, u)
+    acc = u.sum(1, keepdim=True) / 0.8 * R[:, :, 2] + dv - down
+    for order, half in ((1, 0.0), (2, 0.025)):
+        y = nb.probe_step(x, u, dv, K, 0.8, down, order)
+        close(y[:, :3], x[:, :3] + 0.05 * (x[:, 3:6] + half * acc))
+        close(y[:, 3:6], x[:, 3:6] + 0.05 * acc)
+        close(quad.rotation(y), R @ torch.linalg.matrix_exp(0.05 * quad.hat(x[:, 15:] + half * dw)))
+        close(y[:, 15:], x[:, 15:] + 0.05 * dw)
+    assert torch.equal(nb.probe_step(x, u, dv, K, 0.8, down), nb.probe_step(x, u, dv, K, 0.8, down, 2))
 
 
 # ---- losses ----
@@ -311,29 +322,49 @@ def test_first_stage_targets_are_the_next_states(nb, monkeypatch):
     assert nb.state_loss(X[:, 10:] + 1.0, X) == pytest.approx(18.0)
 
 
+def test_first_stage_gradients(nb, sim):
+    """Targets and SIGReg must both train the encoder, as in the paper."""
+    torch.manual_seed(0)
+    m, w = nb.WorldModel(sim["stats"][1.0]), sim["sets"]["check"]["as flown"]
+    X, U = w["X"][:8], w["U"][:8]
+
+    def gradient(f):
+        m.zero_grad()
+        f().backward()
+        return torch.cat([p.grad.flatten() for p in m.parameters()])
+    g = lambda: torch.Generator().manual_seed(0)
+    whole, fit, reg = gradient(lambda: nb.jepa_loss(m, X, U, g(), 0.02)), gradient(lambda: nb.jepa_loss(m, X, U, g(), 0.0)), gradient(lambda: nb.sigreg(m.rollout(X, U), g()))
+    close(whole, fit + 0.02 * reg, atol=1e-4, rtol=1e-3)
+    assert reg.abs().max() > 0
+    pred, target = m.rollout(X, U), m.encode_x(X)[:, 1:]
+    by_hand = gradient(lambda: ((m.rollout(X, U) - m.encode_x(X)[:, 1:]) ** 2).sum(-1).mean())
+    frozen_target = gradient(lambda: ((m.rollout(X, U) - target.detach()) ** 2).sum(-1).mean())
+    close(fit, by_hand)
+    assert (fit - frozen_target).norm() > 0.05 * fit.norm() and pred.shape == target.shape
+
+
 # ---- training ----
 
-def test_statistics_and_physics_use_training_flights_only(nb, sim):
-    N, poisoned = sim["flight_rows"], {k: v for k, v in sim.items()}
+def test_statistics_and_physics_use_their_share_of_the_training_flights_only(nb, sim):
+    N, few = sim["flight_rows"], nb.smaller(sim, 0.2)
     rows = torch.zeros(len(sim["X"]), dtype=torch.bool)
-    rows[(torch.unique(sim["starts"] // N)[:, None] * N + torch.arange(N)).flatten()] = True
-    assert 0 < (~rows).sum() < len(rows)
+    rows[(torch.unique(few["starts"] // N)[:, None] * N + torch.arange(N)).flatten()] = True
+    assert 0 < rows.sum() < 0.4 * len(rows)
+    poisoned = {**few, "sets": None}
     for k in ("X", "U", "S"):
         poisoned[k] = sim[k].clone()
         poisoned[k][~rows] = float("nan")
     poisoned["L"] = sim["L"].clone()
     poisoned["L"][~rows[::N]] = float("nan")
-    poisoned["sets"] = None
-    a, b = nb.statistics(sim), nb.statistics(poisoned)
-    assert all(torch.equal(a[k], b[k]) for k in a)
-    p, q = nb.fit_prior(sim), nb.fit_prior(poisoned)
+    a, b = nb.statistics(few), nb.statistics(poisoned)
+    assert all(torch.equal(a[k], b[k]) for k in a) and not torch.equal(a["x_std"], nb.statistics(sim)["x_std"])
+    p, q = nb.fit_prior(few), nb.fit_prior(poisoned)
     assert all(torch.isfinite(q[k]).all() and torch.equal(p[k], q[k]) for k in p)
-    few = nb.fit_prior(nb.smaller(sim, 0.2))
-    assert not torch.allclose(few["mean"], p["mean"])                                        # little data means little data for physics too
+    assert not torch.allclose(p["mean"], nb.fit_prior(sim)["mean"])                          # little data means little data for physics too
 
 
 def test_only_the_true_parameters_read_the_true_vehicle(nb, sim):
-    w = {k: v[:6] for k, v in sim["sets"]["val"]["logged"].items()}
+    w = {k: v[:6] for k, v in sim["sets"]["val"]["as flown"].items()}
     wrong = {**w, "L": w["L"] * 1.3, "S": w["S"] + 1}
     m = nb.physics_methods(sim)
     a, b = nb.score(m, w, "cpu"), nb.score(m, wrong, "cpu")
@@ -343,55 +374,112 @@ def test_only_the_true_parameters_read_the_true_vehicle(nb, sim):
 def test_every_model_gets_the_same_budget_weights_and_settings(nb, sim, monkeypatch):
     calls = []
 
-    def fake(name, module, loss, data, steps, batch, rates, seed, recipe, ckpt=None, log=print, **k):
-        w = sim["sets"]["val"]["logged"]
+    def fake(name, module, loss, data, steps, batch, rates, seed, recipe, first=0, ckpt=None, log=print, **k):
+        w = sim["sets"]["val"]["as flown"]
         loss(w["X"][:8, :30], w["U"][:8, :29], torch.Generator().manual_seed(0))
-        calls.append(dict(name=name, steps=steps, start={n: v.clone() for n, v in module.state_dict().items()}, peak=max(rates(k) for k in range(steps)), last=rates(steps - 1),
+        calls.append(dict(name=name, steps=steps, first=first, start={n: v.clone() for n, v in module.state_dict().items()}, rates=[rates(k) for k in range(steps)],
                           windows=len(data["starts"])))
         with torch.no_grad():
             for p in module.parameters():
                 if p.requires_grad:
                     p.add_(0.25)
         return []
-    used = []
-    real_sigreg, real_jepa = nb.sigreg, nb.jepa_loss
+    used, real_jepa = [], nb.jepa_loss
     monkeypatch.setitem(nb.__dict__, "train", fake)
     monkeypatch.setitem(nb.__dict__, "jepa_loss", lambda world, X, U, gen, lam: used.append(lam) or real_jepa(world, X, U, gen, lam))
-    assert real_sigreg
     cfg = dict(warmup=40, cosine=200, probe=100, batch=8)
-    models, _, health = nb.train_models(sim, cfg, 0, log=lambda s: None)
+    models, _, health = nb.train_models(sim, cfg, 0, log=lambda s: None, only=nb.LEARNED)
     by = {c["name"]: c for c in calls}
-    total = lambda *n: sum(by[k]["steps"] for k in n)
-    assert total("SkyJEPA, stage 1", "SkyJEPA, stage 2") == total("Reconstruction, stage 1", "Reconstruction, stage 2") == total("Direct") \
-        == total("JEPA start, stage 1", "JEPA start, stage 2") == total("Predictive") == 340
-    assert total("Untrained, probe") == by["SkyJEPA, stage 2"]["steps"] == 100
-    close(models["Untrained encoder + probe"].world.head.weight, by["SkyJEPA, stage 1"]["start"]["head.weight"])        # its encoder never learns
-    assert by["SkyJEPA, stage 1"]["steps"] == 240 and by["SkyJEPA, stage 1"]["peak"] == pytest.approx(5e-3) and by["Direct"]["peak"] == pytest.approx(5e-3)
+    pairs = [("SkyJEPA, stage 1", "SkyJEPA, stage 2"), ("Reconstruction, stage 1", "Reconstruction, stage 2"), ("JEPA start, stage 1", "JEPA start, stage 2"),
+             ("Direct restarted, stage 1", "Direct restarted, stage 2")]
+    for one, two in pairs:                                                                  # equal budgets, and stage 2 goes on where stage 1 stopped
+        assert by[one]["steps"] + by[two]["steps"] == 340 and by[one]["first"] == 0 and by[two]["first"] == by[one]["steps"]
+    assert by["Direct"]["steps"] == by["Predictive"]["steps"] == 340 and by["SkyJEPA, stage 1"]["steps"] == 240
+    assert (by["Untrained, probe"]["steps"], by["Untrained, probe"]["first"], by["Untrained, probe"]["rates"]) == tuple(by["SkyJEPA, stage 2"][k] for k in ("steps", "first", "rates"))
+    assert by["SkyJEPA, stage 1"]["rates"] == by["Reconstruction, stage 1"]["rates"] and max(by["Direct"]["rates"]) == max(by["SkyJEPA, stage 1"]["rates"]) == pytest.approx(5e-3)
+    peaks = {n: max(c["rates"]) for n, c in by.items()}
+    assert peaks == pytest.approx({**{n: 5e-3 for n in peaks}, **{n: 1e-3 for n in ("SkyJEPA, stage 2", "Reconstruction, stage 2", "Untrained, probe")},
+                                   **{n: 2e-3 for n in ("JEPA start, stage 2", "Direct restarted, stage 2")}}, rel=1e-3)
+    assert all(by["JEPA start, stage " + s]["rates"] == by["Direct restarted, stage " + s]["rates"] for s in "12")
     first = by["SkyJEPA, stage 1"]["start"]
     assert all(torch.equal(first[k], by["JEPA start, stage 1"]["start"][k]) and torch.equal(first[k], by["Direct"]["start"]["world." + k])
-               and torch.equal(first[k], by["Reconstruction, stage 1"]["start"]["0." + k]) for k in first)
+               and torch.equal(first[k], by["Direct restarted, stage 1"]["start"]["world." + k]) and torch.equal(first[k], by["Reconstruction, stage 1"]["start"]["0." + k]) for k in first)
     assert torch.equal(first["gru.weight_ih"], by["Predictive"]["start"]["gru.weight_ih"])
-    assert torch.equal(by["JEPA start, stage 2"]["start"]["world.head.weight"], first["head.weight"] + 0.25)      # it builds on its own first stage
-    close(models["SkyJEPA"].world.head.weight, first["head.weight"] + 0.25)                    # stage 2 left the world model alone
-    close(models["Reconstruction + probe"].world.head.weight, first["head.weight"] + 0.25)
+    for one, two in pairs[2:]:
+        assert torch.equal(by[two]["start"]["world.head.weight"], first["head.weight"] + 0.25)    # it builds on its own first stage
+    for name in ("SkyJEPA", "Reconstruction + probe"):
+        close(models[name].world.head.weight, first["head.weight"] + 0.25)                    # stage 2 left the world model alone
+    close(models["Untrained encoder + probe"].world.head.weight, first["head.weight"])        # its encoder never learns
     assert set(used) == {0.02} and set(health) == {"SkyJEPA", "JEPA start"} and list(models) == nb.LEARNED
     calls.clear(); used.clear()
-    nb.train_models(sim, cfg, 0, log=lambda s: None, **nb.VARIANTS["LeJEPA balance"])
-    assert set(used) == {0.32} and {c["name"].split(",")[0] for c in calls} == {"SkyJEPA", "JEPA start"}
+    nb.train_models(sim, cfg, 0, log=lambda s: None, **nb.VARIANTS["16x SIGReg"])
+    assert set(used) == {0.32} and {c["name"].split(",")[0] for c in calls} == {"SkyJEPA"}
+    calls.clear()
+    nb.train_models(sim, cfg, 0, log=lambda s: None, **nb.VARIANTS["gentler rate"])
+    assert [(c["name"], max(c["rates"])) for c in calls] == [("Direct", pytest.approx(2e-3))]
+    models = nb.train_models(sim, cfg, 0, log=lambda s: None, **nb.VARIANTS["paper's step"])[0]
+    assert {m.probe.order for m in models.values()} == {1} and nb.Probed(sim["stats"][1.0], True).probe.order == 2
     calls.clear()
     nb.train_models(sim, cfg, 0, log=lambda s: None, **nb.VARIANTS["little data"])
     assert {c["windows"] for c in calls} == {len(nb.smaller(sim, 0.2)["starts"])} and len(sim["starts"]) > 3 * calls[0]["windows"]
+    full = dict(warmup=4000, cosine=20000, probe=10000)
+    assert nb.updates("real", "main", full) == 6 * 34000 + 10000 and nb.updates("simulated", "main", full) == 5 * 34000 + 10000 and nb.updates("real", "16x SIGReg", full) == 34000
+
+
+def test_statistics_have_the_right_size(nb, sim):
+    """Outputs of the probe are multiplied by these, so a wrong one would cripple it without any error."""
+    s = nb.statistics(sim)
+    X, U = nb.batch_of(sim, sim["starts"][::11], nb.T)
+    d = X[:, 1:] - X[:, :-1]
+    push = d[..., 3:6] / 0.05 - U.sum(-1, keepdim=True) / 1.3 * X[:, :-1, 12:15]
+    close(s["dv_scale"], push.flatten(0, 1).std(0), rtol=0.1, atol=0)
+    close(s["K_scale"] * (U - U.mean(-1, keepdim=True)).std(), (d[..., 15:] / 0.05).flatten(0, 1).std(0), rtol=0.1, atol=0)
+    close(s["x_std"], X.flatten(0, 1).std(0), rtol=0.1, atol=0.02)
+    close(s["move_std"][:3], d[..., :3].flatten(0, 1).std(0), rtol=0.1, atol=0)
+    close(s["move_std"][6:9], (X[:, :-1, 15:] * 0.05).flatten(0, 1).std(0), rtol=0.15, atol=0)
+    close(s["rel_std"], (X[:, 9:, :3] - X[:, :-9, :3]).flatten(0, 1).std(0), rtol=0.1, atol=0)
+
+
+def test_the_check_set_picks_the_weights_and_validation_is_never_read(nb, sim):
+    poisoned = {**sim, "sets": {"check": sim["sets"]["check"], "val": {k: {n: v if n == "group" else v * float("nan") for n, v in w.items()} for k, w in sim["sets"]["val"].items()}}}
+    a, b = small_train(nb, sim), small_train(nb, poisoned)
+    assert a[0] == b[0] and all(torch.equal(p, q) for p, q in zip(a[1], b[1]))
+
+
+def test_gradients_are_clipped(nb, sim, monkeypatch):
+    seen, real_clip = [], torch.nn.utils.clip_grad_norm_
+    monkeypatch.setattr(nb.nn.utils, "clip_grad_norm_", lambda p, m: seen.append(m) or real_clip(p, m))
+    w = torch.nn.Linear(1, 1)
+    nb.train("x", w, lambda X, U, g: w(X[:1, 0, :1]).pow(2).mean(), sim, 5, 4, lambda k: 1e-4, 0, "r", log=lambda s: None)
+    assert seen == [0.5] * 5
+
+
+def test_the_same_update_uses_the_same_windows_in_every_model(nb, sim):
+    def windows(name, steps, first):
+        seen, w = [], torch.nn.Linear(1, 1)
+
+        def loss(X, U, g):
+            if torch.is_grad_enabled():
+                seen.append((X[:, 0, 0].clone(), torch.rand(1, generator=g).item()))
+            return w(X[:1, 0, :1]).pow(2).mean()
+        nb.train(name, w, loss, sim, steps, 16, lambda k: 1e-4, 3, "r", first=first, log=lambda s: None)
+        return seen
+    one, two = windows("a", 9, 0), windows("another name", 4, 5)
+    assert all(torch.equal(p[0], q[0]) and p[1] == q[1] for p, q in zip(one[5:], two)) and not torch.equal(one[0][0], one[1][0])
+
+
+RATE = 1e-3
 
 
 def small_train(nb, sim, ckpt=None, cut=None, recipe="r", steps=8):
     torch.manual_seed(0)
-    m = nb.WorldModel(sim["stats"][1.0])
+    m, calls = nb.WorldModel(sim["stats"][1.0]), []
 
     def lr(k):
-        if k == cut:
+        if k == cut and torch.is_grad_enabled() and calls.append(k) is None and len(calls) > 1:      # once for the recipe, once in training
             raise KeyboardInterrupt
-        return 1e-3 * (k + 1)
-    curve = nb.train("world", m, lambda X, U, g: nb.jepa_loss(m, X, U, g, 0.02), sim, steps, 16, lr, 0, recipe, ckpt, save_every=0, log=lambda s: None, checks=4)
+        return RATE * (k + 1)
+    curve = nb.train("world", m, lambda X, U, g: nb.jepa_loss(m, X, U, g, 0.02), sim, steps, 16, lr, 0, recipe, 0, ckpt, save_every=0, log=lambda s: None, checks=4)
     return curve, [p.detach().clone() for p in m.parameters()]
 
 
@@ -407,6 +495,13 @@ def test_a_cut_off_stage_ends_as_if_never_cut(nb, sim, tmp_path):
         small_train(nb, sim, path, recipe="other")
     with pytest.raises(RuntimeError, match="another recipe"):
         small_train(nb, sim, path, steps=12)
+    real_rate = small_train.__globals__["RATE"]
+    try:
+        small_train.__globals__["RATE"] = 2e-3
+        with pytest.raises(RuntimeError, match="another recipe"):
+            small_train(nb, sim, path)                                                       # another learning rate is another recipe
+    finally:
+        small_train.__globals__["RATE"] = real_rate
 
 
 def test_training_minimises_the_loss_it_is_given_and_keeps_the_best_check(nb, sim):
@@ -434,7 +529,7 @@ def test_learning_rate(nb):
 
 
 def test_fit_recovers_a_vehicle_from_exact_history(nb, sim):
-    w = {k: v[:20] for k, v in sim["sets"]["val"]["what if"].items()}
+    w = {k: v[:20] for k, v in sim["sets"]["val"]["changed"].items()}
     L, s = w["L"].double(), w["S"].double()
     X = torch.cat([w["X"][:, nb.H - 1:nb.H].double(), nb.physics_rollout(L, s, w["X"][:, nb.H - 1].double(), w["U"][:, nb.H - 1:nb.H + 28].double())], 1)
     U, prior = w["U"][:, nb.H - 1:nb.H + 28].double(), nb.fit_prior(sim)
@@ -448,8 +543,11 @@ def test_fit_recovers_a_vehicle_from_exact_history(nb, sim):
 # ---- scoring ----
 
 def test_scoring_hides_the_future_and_lines_up_the_steps(nb, sim):
-    w = {k: v[:7] for k, v in sim["sets"]["val"]["logged"].items()}
+    w = {k: v[:7] for k, v in sim["sets"]["val"]["as flown"].items()}
     truth = w["X"][:, nb.H:]
+    shifted = nb.score({"x": lambda q: truth + torch.tensor([0.0] * 3 + [0.0, 4.0, 3.0] + [0.0] * 12)}, w, "cpu")["x"]
+    close(shifted[2], torch.full((7, 60), 5.0), atol=1e-4, rtol=0)                          # position, rotation, velocity
+    assert shifted[:2].abs().max() < 1e-2
     late = truth.clone()
     late[2, 30:, 0] = float("inf")
     e = nb.score({"peeks": lambda q: q["X"][:, nb.H:], "off by 3 m": lambda q: truth[:, :] + torch.tensor([3.0] + [0.0] * 17), "lost": lambda q: late,
@@ -458,6 +556,9 @@ def test_scoring_hides_the_future_and_lines_up_the_steps(nb, sim):
     close(e["off by 3 m"][0], torch.full((7, 60), 3.0), atol=1e-4, rtol=0)
     assert torch.isinf(e["lost"][0, 2, 30:]).all() and (e["lost"][0, 2, :30] == 0).all()
     assert torch.isinf(e["lost once"][0][:, 5:]).all() and torch.isfinite(e["lost once"][0][:, :5]).all()         # one bad step is not forgiven later
+    ramp = torch.arange(1.0, 61)[None, None].expand(3, 7, 60)
+    cells = [c.split(" ")[0] for c in nb.table({"ramp": ramp}, w["group"]).splitlines()[-1].split(" | ")[1:]]
+    assert cells == ["5", "10", "20", "40"] * 2 + ["0"]                                     # every column shows its own horizon
     assert "7 of 7" in nb.table({"lost once": e["lost once"]}, w["group"]) and [nb.at(s) for s in (0.25, 0.5, 1, 2)] == [4, 9, 19, 39]
 
 
@@ -478,49 +579,79 @@ def test_the_comparison_names_the_right_winner(nb):
     g = torch.Generator().manual_seed(0)
     group = torch.arange(40).repeat_interleave(5)
     b = [1 + torch.rand(200, generator=g) for _ in range(5)]
-    scaled = lambda c: [c * e for e in b]
-    ratio, lo, hi, verdict = nb.contrast(scaled(0.8), b, group)
-    assert (ratio, lo, hi) == pytest.approx((0.8, 0.8, 0.8)) and verdict == "the first is better"
-    assert nb.contrast(scaled(1.25), b, group)[3] == "the second is better"
-    assert nb.contrast(scaled(1.02), b, group)[3] == "no meaningful difference"
-    assert nb.contrast(scaled(0.8)[:2], b[:2], group)[3] == "too few seeds to judge"
-    lost = scaled(0.8)
-    lost[1] = lost[1].clone()
-    lost[1][3] = math.inf
-    assert "failed" in nb.contrast(lost, b, group)[3]
-    mixed = [b[0] * 0.7, b[1] * 1.4, b[2] * 0.7, b[3] * 1.4, b[4]]                             # seeds disagree
-    assert nb.contrast(mixed, b, group)[3] == "not settled"
+    scaled = lambda *c: [k * e for k, e in zip(c * 5 if len(c) == 1 else c, b)]
+    say = lambda a: nb.verdict(*nb.contrast(a, b, group)[1:])
+    assert nb.contrast(scaled(0.8), b, group) == pytest.approx((0.8, 0.8, 0.8))
+    assert say(scaled(0.8)) == "the first is better" and say(scaled(1.25)) == "the second is better" and say(scaled(1.02)) == "no meaningful difference"
+    assert say(scaled(0.7, 1.4, 0.7, 1.4, 1.0)) == "not settled"                             # seeds disagree
     one = [e.clone() for e in b]
     for e in one:
         e[:5] = 30.0                                                                          # one bad vehicle must not settle it
-    assert nb.contrast(one, b, group)[3] == "not settled"
+    assert say(one) == "not settled"
+    lost = scaled(0.8)
+    lost[1] = lost[1].clone()
+    lost[1][3] = math.inf
+    assert say(lost) == "cannot be judged" and math.isnan(nb.contrast(scaled(0.8)[:1], b[:1], group)[1])
+    for lo, hi in ((0.7, 0.9), (0.97, 1.02), (0.9, 0.98), (0.8, 1.3)):                        # swapping the models swaps the answer
+        assert nb.verdict(1 / hi, 1 / lo) == nb.verdict(lo, hi).replace("first", "x").replace("second", "first").replace("x", "second")
 
 
-def test_the_report_averages_the_right_runs(nb, sim, tmp_path, monkeypatch):
+def test_the_interval_covers_the_truth_as_often_as_it_says(nb):
+    """Many made-up studies with no true difference: 5 seeds, 14 recordings of unequal difficulty."""
+    g, hit, n = torch.Generator().manual_seed(0), 0, 400
+    group = torch.arange(14)
+    for _ in range(n):
+        hard = torch.exp(0.5 * torch.randn(14, generator=g))
+        by_group, by_seed = 0.1 * torch.randn(14, generator=g), 0.1 * torch.randn(5, generator=g)
+        a = [hard * torch.exp(by_group + s + 0.05 * torch.randn(14, generator=g)) for s in by_seed]
+        _, lo, hi = nb.contrast(a, [hard] * 5, group)
+        hit += lo <= 1 <= hi
+    assert 0.92 <= hit / n <= 0.99
+
+
+def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
     out, cfg = tmp_path / "out", dict(TINY)
-    data = {**{k: v for k, v in sim.items() if k not in ("S", "L")}, "sets": {"val": {"logged": sim["sets"]["val"]["logged"]}}}
-    W = len(data["sets"]["val"]["logged"]["group"])
-    flat = lambda v: torch.full((2, W, 60), float(v))
-    file = str(tmp_path / "simulated.pt")
-    torch.save(dict(data=data, physics={1.0: {"logged": {"Fitted physics": flat(7)}}, 0.2: {"logged": {"Fitted physics": flat(9)}}}, version=nb.VERSION), file)
-    queue = [("simulated", v, s) for v in ("main", "little data") for s in range(4)]
-    for variant, base in (("main", 1.0), ("little data", 3.0)):
-        for s in range(3):
-            folder = pathlib.Path(nb.entry_folder(str(out), "simulated", variant, s))
-            folder.mkdir(parents=True)
-            torch.save({"errors": {"logged": {n: flat(base + s + i) for i, n in enumerate(nb.LEARNED)}}}, folder / "errors.pt")
-            health = {"SkyJEPA": dict(spread=0.9 if s else 0.01, rank=9.0, missed=0.1)}
-            (folder / "result.json").write_text(json.dumps(dict(identity=nb.identity("simulated", variant, s, cfg, data), health=health)))
-    text = nb.report(str(out), {"simulated": (file, cfg)}, queue)
-    main, little = text.split("## simulated flights, little data")
-    assert "| SkyJEPA | 2 ± 1 |" in main and "| Direct + probe | 5 ± 1 |" in main and "| Fitted physics | 7 |" in main and "| SkyJEPA | 4 ± 1 |" in little and "| Fitted physics | 9 |" in little
-    assert "**Missing: [3].**" in main and "**1 of 3 collapsed.**" in main
-    exact = math.exp(sum(math.log((1 + s) / (4 + s)) for s in range(3)) / 3)
-    assert f"- SkyJEPA / Direct + probe: {exact:.3f} (0.250 to 0.500): the first is better" in main
-    folder = pathlib.Path(nb.entry_folder(str(out), "simulated", "main", 1))
-    (folder / "result.json").write_text(json.dumps(dict(identity="something else", health={})))
-    with pytest.raises(RuntimeError, match="another version"):
-        nb.report(str(out), {"simulated": (file, cfg)}, queue)
+    data = {**{k: v for k, v in sim.items() if k not in ("S", "L")}, "kind": "real", "sets": {"val": {"as flown": sim["sets"]["val"]["as flown"]}}}
+    W, file = len(data["sets"]["val"]["as flown"]["group"]), str(tmp_path / "real.pt")
+    shape = torch.where(torch.arange(60) == nb.at(0.5), 1.0, 1000.0) * torch.tensor([1.0, 100.0, 10.0])[:, None, None]       # only position at 0.5 s is v itself
+    flat = lambda v: (v * shape).expand(3, W, 60).clone()
+    torch.save(dict(data=data, physics={1.0: {"as flown": {"Standard physics": flat(70)}}, 0.2: {"as flown": {"Standard physics": flat(90)}}}, code=nb.CODE), file)
+    queue = [("real", v, s) for v in nb.VARIANTS for s in (range(5, 10) if v == "more seeds" else range(5))]
+
+    def put(variant, s, errors, identity=None):
+        folder = pathlib.Path(nb.entry_folder(str(out), "real", variant, s))
+        folder.mkdir(parents=True, exist_ok=True)
+        who = identity or nb.identity("real", variant, s, cfg, data)
+        torch.save({"identity": who, "errors": {"as flown": errors}}, folder / "errors.pt")
+        (folder / "result.json").write_text(json.dumps(dict(identity=who, health={"SkyJEPA": dict(spread=0.9 if s else 0.01, rank=9.0, missed=0.1)})))
+        return folder
+    report = lambda: nb.report(str(out), {"real": (file, cfg)}, queue)
+    for variant, base in (("main", 10.0), ("more seeds", 10.0), ("little data", 30.0), ("16x SIGReg", 5.0), ("gentler rate", 20.0)):
+        for s in range(5) if variant != "main" else range(4):
+            put(variant, s + 5 * (variant == "more seeds"), {n: flat(base + s + 10 * nb.LEARNED.index(n)) for n in nb.planned("real", variant)})
+    text = report()
+    part = {p.split("\n")[0]: p for p in text.split("## real flights, ")[1:]}
+    row = lambda name, method: [c.strip() for c in next(line for line in part[name].splitlines() if line.startswith(f"| {method} |")).split("|")][3]
+    assert (row("main", "SkyJEPA"), row("main", "Direct + probe"), row("main", "Standard physics")) == ("11.5 ± 1.3", "41.5 ± 1.3", "70")
+    assert (row("little data", "SkyJEPA"), row("little data", "Standard physics"), row("16x SIGReg", "SkyJEPA")) == ("32 ± 1.6", "90", "7 ± 1.6")
+    cells = next(line for line in part["main"].splitlines() if line.startswith("| SkyJEPA |")).split("|")
+    assert cells[6].startswith(" 1.15e+06") and cells[10].startswith(" 115 ±") and cells[11].startswith(" 11.5 ±")          # rotation, velocity, median
+    assert "**Missing: [4].**" in part["main"] and "**1 of 4 collapsed.**" in part["main"] and "No verdict yet: 9 of 10 seeds" in text and "Verdict:" not in text
+    mean = lambda a, b, seeds: math.exp(sum(math.log((a + s % 5) / (b + s % 5)) for s in seeds) / len(seeds))
+    assert f"- SkyJEPA / Direct + probe: {mean(10, 40, range(4)):.3f} (" in part["main"] and "per seed 0.25, 0.27, 0.29, 0.30" in part["main"]
+    assert f"- SkyJEPA / Direct + probe: {mean(10, 40, [0, 1, 2, 3, 5, 6, 7, 8, 9]):.3f} (" in part["more seeds"]                 # main and more seeds together
+    assert f"- SkyJEPA / SkyJEPA (main): {mean(5, 10, range(4)):.3f} (" in part["16x SIGReg"] and f"- SkyJEPA / Direct + probe (main): {mean(5, 40, range(4)):.3f} (" in part["16x SIGReg"]
+    assert f"- Direct + probe / Direct + probe (main): {mean(50, 40, range(4)):.3f} (" in part["gentler rate"] and "- Direct + probe / SkyJEPA (main): " in part["gentler rate"]
+    folder = put("main", 4, {n: flat(14 + 10 * i) for i, n in enumerate(nb.LEARNED)})
+    assert "Verdict: **the first is better**" in report()
+    good = (folder / "errors.pt").read_bytes()
+    (folder / "errors.pt").write_bytes(good[:200])                                            # damaged: counts as missing, and is done again
+    assert "No verdict yet: 9 of 10 seeds" in report()
+    put("main", 4, {n: flat(1) for n in nb.LEARNED[:3]})                                      # incomplete: the same
+    assert "No verdict yet: 9 of 10 seeds" in report()
+    put("main", 4, {n: flat(1) for n in nb.LEARNED}, identity="something else")               # sound, but made by something else: refused
+    with pytest.raises(RuntimeError, match="other code"):
+        report()
 
 
 # ---- backup and launcher ----
@@ -541,46 +672,86 @@ def test_backup_and_restore(nb, tmp_path, monkeypatch):
     b = nb.Backup(str(out), str(drive), said.append)
     assert b.save(now=True) and read(drive) == {"summary.md": "s", "a/world.pt.part": "p"}
     (out / "a/world.pt.part").unlink()
-    write(out, {"a/world.pt": "done", "summary.md": "newer"})
-    assert b.save(now=True) and read(drive) == {"summary.md": "newer", "a/world.pt": "done"}
+    write(out, {"a/world.pt": "done", "summary.md": "newer", "a/errors.pt": "e"})
+    assert b.save(now=True) and read(drive) == {"summary.md": "newer", "a/world.pt": "done", "a/errors.pt": "e"}
+    (drive / "a/world.pt").unlink()                                                          # lost or changed in Drive after it was copied
+    write(drive, {"a/errors.pt": "?"})
+    assert b.save(now=True) and read(drive)["a/world.pt"] == "done" and read(drive)["a/errors.pt"] == "e"
     write(new, {"summary.md": "mine"})
-    assert nb.restore(str(new), str(drive)) == 1 and read(new) == {"summary.md": "mine", "a/world.pt": "done"}
+    assert nb.restore(str(new), str(drive)) == 2 and read(new) == {"summary.md": "mine", "a/world.pt": "done", "a/errors.pt": "e"}
     write(out, {"summary.md": "newest"})
     monkeypatch.setattr(nb.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("Transport endpoint is not connected")))
     assert not b.save(now=True) and "not connected" in said[-1]
     monkeypatch.undo()
     assert read(drive)["summary.md"] == "newer" and b.save(now=True) and read(drive)["summary.md"] == "newest"
+    monkeypatch.setattr(nb.os, "walk", lambda *a, **k: (_ for _ in ()).throw(PermissionError("no")))
+    assert not b.save(now=True)                                                              # an unreadable folder is not an empty one
+    monkeypatch.undo()
     assert not nb.Backup(str(out), None).save(now=True)                                       # no Drive: never "safe"
+    gone = nb.Backup(str(out), str(tmp_path / "gone"), said.append, mount=str(tmp_path / "gone"))
+    assert not gone.save(now=True) and not (tmp_path / "gone").exists() and "no longer connected" in said[-1]
+
+
+def test_restore_prefers_the_save_that_is_further_along(nb, tmp_path):
+    out, drive = tmp_path / "out", tmp_path / "drive"
+    for folder, a, b in ((out, 100, 300), (drive, 200, 50)):
+        folder.mkdir()
+        torch.save({"done": a}, folder / "a.pt.part")
+        torch.save({"done": b}, folder / "b.pt.part")
+    assert nb.restore(str(out), str(drive)) == 1 and nb.progress(out / "a.pt.part") == 200 and nb.progress(out / "b.pt.part") == 300
+
+
+@pytest.mark.parametrize("copied, flushed", [(True, True), (False, True), (True, False)])
+def test_the_machine_is_released_only_when_everything_is_in_drive(nb, tmp_path, monkeypatch, copied, flushed):
+    done, colab = [], types.ModuleType("google.colab")
+
+    def flush(timeout_ms=None):
+        done.append("flush")
+        if not flushed:
+            raise ValueError("timed out")
+    colab.runtime = types.SimpleNamespace(unassign=lambda: done.append("release"))
+    monkeypatch.setitem(__import__("sys").modules, "google.colab", colab)
+    monkeypatch.setitem(__import__("sys").modules, "google", types.ModuleType("google"))
+    answers = iter([True, False, copied] + [False] * 9)
+    monkeypatch.setattr(nb.time, "sleep", lambda s: done.append("wait") if s == 300 else None)
+    cell = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][2]
+    space = {**nb.__dict__, "RUN": "full", "GPU": False, "DRIVE": "d", "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": True, "real": "r",
+             "ready_file": lambda *a: "s", "choose_parallel": lambda *a: (2, None, 100.0), "backup": types.SimpleNamespace(save=lambda now: next(answers)),
+             "drive": types.SimpleNamespace(flush_and_unmount=flush), "run_parallel": lambda *a, **k: done.append("run") or ([], [])}
+    exec(compile(cell, "last cell", "exec"), space)
+    assert done == ["run"] + ["wait"] * (1 if copied else 6) + (["flush"] if copied else []) + (["release"] if copied and flushed else [])
 
 
 @pytest.fixture(scope="module")
 def ready(nb, tmp_path_factory):
     work = tmp_path_factory.mktemp("work")
     parts = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "code"]
-    code = work / "code.py"
-    code.write_text("\n\n".join(parts) + "\n\nif __name__ == '__main__':\n    worker(json.loads(sys.argv[1]))\n", encoding="utf-8")
+    code, text = work / "code.py", "\n\n".join(parts) + "\n\nif __name__ == '__main__':\n    worker(json.loads(sys.argv[1]))\n"
+    code.write_text(text, encoding="utf-8")
+    nb.CODE = nb.code_id(text)
     nb.prepare("simulated", TINY, str(work / "simulated.pt"), "cpu", log=lambda s: None)
     return str(code), {"simulated": (str(work / "simulated.pt"), TINY)}, str(work)
 
 
-def test_the_list_survives_a_failure_and_skips_finished_entries(nb, ready, tmp_path, capsys):
+def test_the_list_survives_a_failure_and_skips_finished_entries(nb, ready, tmp_path, capsys, monkeypatch):
     code, files, work = ready
-    queue = [("simulated", "no such variant", 0), ("simulated", "main", 0)]
-    monkey = nb.VARIANTS
-    monkey["no such variant"] = {}                                                            # known here, unknown to the separate process
-    try:
-        assert nb.run_parallel(queue, files, str(tmp_path), code, work, 2, False, attempts=2) == [("simulated", "no such variant", 0)]
-    finally:
-        del monkey["no such variant"]
+    monkeypatch.setitem(nb.VARIANTS, "no such variant", {})                                   # known here, unknown to the separate process
+    monkeypatch.setitem(nb.__dict__, "CODE", nb.code_id(pathlib.Path(code).read_text(encoding="utf-8")))
+    queue, drive = [("simulated", "no such variant", 0), ("simulated", "little data", 0)], tmp_path.parent / (tmp_path.name + "_drive")
+    backup = nb.Backup(str(tmp_path), str(drive))
+    assert nb.run_parallel(queue, files, str(tmp_path), code, work, 2, False, attempts=5, backup=backup, pause=(0,)) == ([("simulated", "no such variant", 0)], [])
     out = capsys.readouterr().out
-    assert "attempt 2 of 2: KeyError" in out and "main, seed 0: done" in out
+    assert "attempt 1 of 5: KeyError" in out and "attempt 2" not in out and "little data, seed 0: done" in out       # this failure would only repeat
+    assert len(list((tmp_path / "failures").iterdir())) == 1 and backup.save(now=True) and (drive / "simulated" / "little_data_s0" / "errors.pt").exists()
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "Given up after 2 attempts" in text and "what if" in text and all(f"| {n} |" in text for n in nb.LEARNED + ["Fitted physics"])
-    result = tmp_path / "simulated" / "main_s0" / "result.json"
+    assert "Entries that failed" in text and "**changed**" in text and all(f"| {n} |" in text for n in nb.planned("simulated", "little data") + ["Fitted physics"])
+    result = tmp_path / "simulated" / "little_data_s0" / "result.json"
     before = result.stat().st_mtime_ns
-    assert nb.run_parallel(queue[1:], files, str(tmp_path), code, work, 1, False, attempts=1) == [] and result.stat().st_mtime_ns == before
+    assert nb.run_parallel(queue[1:], files, str(tmp_path), code, work, 1, False, attempts=1) == ([], []) and result.stat().st_mtime_ns == before
     locked = torch.load(files["simulated"][0] + ".locked_test", weights_only=True)
-    assert set(locked) == {"logged", "what if"} and "test" not in torch.load(files["simulated"][0], weights_only=True)["data"]["sets"]
+    saved = torch.load(files["simulated"][0], weights_only=True)["data"]
+    assert set(locked) == {"as flown", "held", "changed"} and set(saved["sets"]) == {"check", "val"}
+    assert "L" not in saved and not any("L" in w or "S" in w for s in saved["sets"].values() for w in s.values())        # no true vehicle reaches the trainings
 
 
 @pytest.fixture
@@ -588,19 +759,29 @@ def no_report(nb, monkeypatch):
     monkeypatch.setitem(nb.__dict__, "report", lambda *a: "")
 
 
-def test_only_silent_entries_are_stopped(nb, no_report, tmp_path):
+def test_only_silent_entries_are_stopped_and_time_is_limited(nb, no_report, tmp_path, capsys):
     (tmp_path / "beats.py").write_text("import json,os,sys,time\nj=json.loads(sys.argv[1])\nfor _ in range(8):\n    open(os.environ['HEARTBEAT'],'w').close(); time.sleep(.5)\n"
                                        "d=f\"{j['out']}/{j['kind']}/{j['variant']}_s{j['seed']}\"; os.makedirs(d); open(d+'/result.json','w').close()")
     (tmp_path / "sleeps.py").write_text("import time; time.sleep(60)")
     (tmp_path / "nothing.py").write_text("pass")
-    go = lambda name: nb.run_parallel([("k", "main", 0)], {"k": ("x", {})}, str(tmp_path / f"out_{name}"), str(tmp_path / f"{name}.py"), str(tmp_path), 1, False, attempts=1, stuck=2)
-    for name, expected in (("beats", []), ("sleeps", [("k", "main", 0)]), ("nothing", [("k", "main", 0)])):       # finishing without a result is a failure
-        (tmp_path / f"out_{name}").mkdir()
-        assert go(name) == expected, name
+    (tmp_path / "memory.py").write_text("raise RuntimeError('CUDA out of memory')")
+    one = ("k", "main", 0)
+
+    def go(name, n=1, queue=(one,), **k):
+        (tmp_path / f"out_{name}").mkdir(exist_ok=True)
+        return nb.run_parallel(list(queue), {"k": ("x", {})}, str(tmp_path / f"out_{name}"), str(tmp_path / f"{name}.py"), str(tmp_path), n, False, **{"attempts": 1, "stuck": 2, **k})
+    assert go("beats") == ([], []) and go("sleeps") == ([one], []) and go("nothing") == ([one], [])       # ending without a result is a failure
+    began = __import__("time").time()
+    assert go("sleeps", stuck=50, stop_at=began + 2, queue=(one, ("k", "main", 1))) == ([], [one, ("k", "main", 1)]) and __import__("time").time() - began < 20
+    capsys.readouterr()
+    began = __import__("time").time()
+    assert go("memory", n=3, attempts=3, env={"X": "1"}, pause=(2, 3)) == ([one], []) and __import__("time").time() - began > 5
+    out = capsys.readouterr().out
+    assert "continuing with 2 at a time" in out and "attempt 3 of 3" in out and "no longer share the GPU" in out
 
 
 def test_speed_test_counts_and_reports_failure(nb, ready, tmp_path):
     code, files, _ = ready
-    assert nb.speed(2, code, files["simulated"][0], TINY, str(tmp_path), False, seconds=1) > 0
+    assert nb.speed(2, code, files["simulated"][0], TINY, str(tmp_path), False, seconds=1)[0] > 0
     (tmp_path / "broken.py").write_text("raise SystemExit(1)")
-    assert nb.speed(2, str(tmp_path / "broken.py"), "x", TINY, str(tmp_path), False, seconds=1) == 0
+    assert nb.speed(2, str(tmp_path / "broken.py"), "x", TINY, str(tmp_path), False, seconds=1)[0] == 0
