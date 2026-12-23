@@ -378,7 +378,7 @@ def test_every_model_gets_the_same_budget_weights_and_settings(nb, sim, monkeypa
     calls = []
 
     def fake(name, objective, weights, learn, data, steps, batch, rates, seeds, recipe, first=0, ckpt=None, log=print, last=False, may_break=False):
-        calls.append(dict(name=name, kind=objective.kind, lam=objective.lam, last=last, may_break=may_break, order=getattr(objective.model, "probe", types.SimpleNamespace(order=None)).order, learn=learn, steps=steps, first=first,
+        calls.append(dict(name=name, kind=objective.kind, lam=objective.lam, on=objective.on, last=last, may_break=may_break, order=getattr(objective.model, "probe", types.SimpleNamespace(order=None)).order, learn=learn, steps=steps, first=first,
                           start=weights, rates=[rates(k) for k in range(steps)], windows=len(data["starts"]), seeds=list(seeds), recipe=recipe))
         assert any(k.startswith(learn) for k in weights)
         return {k: v + 0.25 if k.startswith(learn) else v for k, v in weights.items()}, []
@@ -415,14 +415,15 @@ def test_every_model_gets_the_same_budget_weights_and_settings(nb, sim, monkeypa
     assert top(run(nb.START, **nb.VARIANTS["starting point"], lam=0.1, peak=5e-4)[0]) == [("jepa", 120, True, 5e-4), ("state", 220, False, 2e-3)] and calls[0]["lam"] == 0.1
     assert top(run(nb.RESTART, **nb.VARIANTS["starting point"])[0]) == [("state", 120, True, 5e-3), ("state", 220, False, 2e-3)]
     assert top(run(nb.RESTART, **nb.VARIANTS["starting point"], peak=5e-4)[0]) == [("state", 120, True, 5e-4), ("state", 220, False, 2e-3)]
-    assert nb.VARIANTS[nb.SEARCHES[0]] != nb.VARIANTS[nb.SEARCHES[1]] and len(sum(nb.HALF.values(), [])) == 13 and set(nb.HALF[nb.SEARCHES[0]]) | set(nb.HALF[nb.SEARCHES[1]]) == set(nb.GRID)
+    assert {x["on"] for n in names for x in c[n]} == {"predicted"} and {x["on"] for x in run(nb.START, last=True, on="encoded")[0].values()} == {"encoded"}
     for name in nb.SEARCHES:                                                                    # every copy has its own weight and rate, and the same start
         half = nb.HALF[name]
         calls.clear()
         _, _, health = nb.train_model(nb.SKY, sim, cfg, [100] * len(half), log=lambda s: None, **nb.VARIANTS[name])
         one, two = calls
-        close(one["start"]["lam"], torch.tensor([lam for lam, _ in half]))
-        assert [pytest.approx(max(r), rel=1e-3) for r in zip(*one["rates"])] == [peak for _, peak in half] and one["last"] and one["may_break"] and len(health) == len(half)
+        close(one["start"]["lam"], torch.tensor([lam for lam, _, _ in half]))
+        assert {one["on"]} == {on for _, _, on in half} == {"predicted" if name == nb.SEARCHES[0] else "encoded"}
+        assert [pytest.approx(max(r), rel=1e-3) for r in zip(*one["rates"])] == [peak for _, peak, _ in half] and one["last"] and one["may_break"] and len(health) == len(half)
         assert not two["last"] and max(two["rates"]) == pytest.approx(1e-3) and "lam" not in two["start"] and all((v == v[:1]).all() for k, v in one["start"].items() if k != "lam")
     assert max(run(nb.DIRECT, **nb.VARIANTS["gentler rate"])[0]["all"]["rates"]) == pytest.approx(2e-3, rel=1e-3)
     paper, members, _ = run(nb.SKY, **nb.VARIANTS["paper's step"])
@@ -430,15 +431,15 @@ def test_every_model_gets_the_same_budget_weights_and_settings(nb, sim, monkeypa
     assert {x["windows"] for x in run(nb.REC, **nb.VARIANTS["little data"])[0].values()} == {len(nb.smaller(sim, 0.2)["starts"])} and len(sim["starts"]) > 3 * calls[0]["windows"]
     recipes = [json.dumps(run(nb.SKY, **nb.VARIANTS[v])[0]["probe"]["recipe"]) for v in ("main", "little data", "paper's weight", "paper's step")]
     assert len(set(recipes)) == 4
-    assert len(nb.GRID) == len(set(nb.GRID)) == 13 and (0.02, 5e-3) in nb.GRID and (0.32, 5e-4) in nb.GRID and nb.GRID[-1] == (0.02 / 2048, 5e-3)
+    assert len(nb.GRID) == len(set(nb.GRID)) == 16 and {(0.02, 5e-3, "predicted"), (0.02 / 2048, 5e-3, "predicted"), (0.32, 1e-3, "encoded"), (5.12, 5e-3, "encoded")} < set(nb.GRID)
 
 
 def test_the_list_and_its_seeds(nb):
     full, tiny = nb.PRESETS["full"], nb.PRESETS["quick"]
-    assert nb.QUEUE == [("real", "search, half 1", nb.SKY), ("real", "search, half 2", nb.SKY), ("real", "best of search", nb.SKY), ("real", "starting point", nb.START), ("real", "starting point", nb.RESTART), ("real", "no physics", nb.PREDICTIVE)]
+    assert nb.QUEUE == [("real", "search, predicted latents", nb.SKY), ("real", "search, encoded latents", nb.SKY), ("real", "best of search", nb.SKY), ("real", "starting point", nb.START), ("real", "starting point", nb.RESTART), ("real", "no physics", nb.PREDICTIVE)]
     assert len(set(nb.KEPT)) == 7 and not set(nb.KEPT) & set(nb.QUEUE) and set(nb.MAIN_ENTRIES) <= set(nb.KEPT) | set(nb.QUEUE) and nb.MAIN_ENTRIES == [("real", "best of search", nb.SKY), ("real", "main", nb.DIRECT), ("real", "gentler rate", nb.DIRECT)]
     assert all(nb.seeds_of(k, v, full) == list(range(10)) for k, v, _ in nb.MAIN_ENTRIES + nb.KEPT)
-    assert nb.seeds_of("real", "search, half 1", full) == nb.seeds_of("real", "search, half 1", tiny) == [100] * 7 and nb.seeds_of("real", "search, half 2", full) == [100] * 6 and nb.seeds_of("real", "starting point", full) == list(range(5))
+    assert nb.seeds_of("real", nb.SEARCHES[0], full) == nb.seeds_of("real", nb.SEARCHES[1], tiny) == [100] * 8 and nb.seeds_of("real", "starting point", full) == list(range(5))
     assert nb.seeds_of("simulated", "main", full) == nb.seeds_of("real", "little data", full) == list(range(5)) and nb.seeds_of("real", "main", tiny) == [0, 1]
     assert nb.updates(nb.UNTRAINED, full) == 10000 and nb.updates(nb.SKY, full) == nb.updates(nb.DIRECT, full) == 34000
     listed = {(v, m) for _, v, m in nb.QUEUE + nb.KEPT}
@@ -807,10 +808,10 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
         nb.save_file(dict(errors={"as flown": change(torch.stack([flat(v) for v in values]))}, info=info), str(folder / "result.pt"))
         return folder / "result.pt"
 
-    def search(best, broken=(3, 4, 5)):
-        """Both halves of the search. Pairs 3, 4 and 5 look best, but must not win: a broken first stage, a probe that never worked, lost rollouts."""
+    def search(best, broken=(3, 4, 12)):
+        """Both halves of the search. Settings 3, 4 and 12 look best, but must not win: a broken first stage, a probe that never worked, lost rollouts."""
         for name in nb.SEARCHES:
-            places = [nb.GRID.index(pair) for pair in nb.HALF[name]]
+            places = [nb.GRID.index(tried) for tried in nb.HALF[name]]
             n, a, b, c = len(places), *broken
             errors = [{best: 0.4, a: 0.1, b: 0.2, c: math.inf}.get(i, 0.5 + 0.01 * i) for i in places]
             seen = dict(prediction=[2.0] * n, sigreg=[3.0] * n, spread=[0.5] * n, target_spread=[0.6] * n, missed=[0.7] * n, rank=[float(i) for i in places], gradient=[1.0] * n)
@@ -820,7 +821,7 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
             info = dict(identity=nb.identity("real", name, nb.SKY, cfg, data, nb.VARIANTS[name]), health=[dict(spread=0.5, rank=1.0, missed=0.2)] * n, check_error=0.5, check_errors=errors, seeds=[100] * n,
                         curves={"stage 1": first, "probe": [(1, [1.0] * n, [math.nan if i == b else 1.0 for i in places], {})]})
             nb.save_file(dict(errors={"as flown": torch.stack([flat(1.0)] * n)}, info=info), str(folder / "result.pt"))
-        return dict(last=True, lam=nb.GRID[best][0], peak=nb.GRID[best][1])
+        return dict(last=True, **dict(zip(("lam", "peak", "on"), nb.GRID[best])))
     report = lambda: nb.report(str(out), {"real": (file, cfg)}, nb.QUEUE)
     ten = lambda first: [first + s for s in range(10)]
     assert "no answer yet" in report()
@@ -829,7 +830,7 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
     put("main", nb.DIRECT, ten(30.0), 4.0)
     put("gentler rate", nb.DIRECT, ten(40.0), 3.0, curve=math.nan)                            # the other way round: must be chosen
     grid = search(9)
-    slow = lambda by=None: put("starting point", nb.RESTART, [30.0 + s for s in range(5)], 9.0, identity=nb.identity("real", "starting point", nb.RESTART, cfg, data, dict(last=True, peak=5e-4), by))
+    slow = lambda by=None: put("starting point", nb.RESTART, [30.0 + s for s in range(5)], 9.0, identity=nb.identity("real", "starting point", nb.RESTART, cfg, data, dict(last=True, peak=5e-3), by))
     slow()
     text = report()
     row = lambda v, m: [c.strip() for c in next(line for line in text.splitlines() if line.startswith(f"| {v} | {m} |")).split("|")]
@@ -838,14 +839,14 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
     assert row("main", nb.SKY)[9].startswith("8.41e+03") and row("main", nb.SKY)[12:15] == ["2.99e+03 ± 3", "14.5 ± 3", f"0 of {10 * W}"]        # rotation, velocity, median, lost
     assert "Finished: 7 of 13 entries. **Missing: best of search, SkyJEPA; starting point, JEPA start; no physics, Predictive; main, Reconstruction + probe;" in text and "**1 of 10 collapsed.**" in text and "Verdict:" not in text and "no answer yet" in text
     assert "gentler rate): seeds [0] stopped being finite" in text and "Best: **gentler rate**" in text and "Settings of SkyJEPA" not in text
-    assert "Lowest error: weight 0.1, rate 0.0005." in text and "| 0.1 | 0.0005 | 0.4 **(best)** | 1 | 1 | 2 | 3 | 0.5 | 0.6 | 0.7 | 9 |" in text and "| search, half" not in text and "| 9.77e-06 | 0.005 |" in text
+    assert "Lowest error: weight 0.32, rate 0.005, SIGReg on the encoded latents (our change to the paper's loss)." in text and "| encoded | 0.32 | 0.005 | 0.4 **(best)** | 1 | 1 | 2 | 3 | 0.5 | 0.6 | 0.7 | 9 |" in text and "| search, half" not in text and "| predicted | 9.77e-06 | 0.005 |" in text
     assert "0.1 (out: the first stage broke) | 1 | nan |" in text and "0.2 (out: the probe was never finite) |" in text and "inf (out: its rollouts were lost) |" in text
     mean = lambda a, b, n: math.exp(sum(math.log((a + s) / (b + s)) for s in range(n)) / n)
     assert f"- SkyJEPA (paper's weight) / Direct + probe (main): {mean(8, 30, 10):.3f} (" in text and f"- Direct + probe (gentler rate) / Direct + probe (main): {mean(40, 30, 10):.3f} (" in text
     ours = lambda **k: put(nb.FOUND, nb.SKY, ten(20.0), 7.0, **{"identity": nb.identity("real", nb.FOUND, nb.SKY, cfg, data, grid), **k})
     path = ours()
     text = report()
-    assert f"SkyJEPA (best of search) / Direct (gentler rate): {mean(20, 40, 10):.3f} (95% interval: " in text and "Verdict: **the first is better**" in text and "Leaving out any one recording" in text and "**Not final.**" in text and "does not test the paper" in text       # `main` did better on every flight, but cannot win
+    assert f"SkyJEPA (best of search) / Direct (gentler rate): {mean(20, 40, 10):.3f} (95% interval: " in text and "Verdict: **the first is better**" in text and "Leaving out any one recording" in text and "SkyJEPA here: weight 0.32, rate 0.005, SIGReg on the encoded latents (our change" in text and "**Not final.**" in text and "does not test the paper" in text       # `main` did better on every flight, but cannot win
     assert "**SkyJEPA (main), stage 1: 10 of 10 seeds kept weights from the first third of training**" in text and "SkyJEPA (best of search), stage 1:" not in text       # it keeps its final weights
     assert "- main question: SkyJEPA (best of search) / Direct + probe (gentler rate): " in text and "per seed 0.50, 0.51, 0.52, 0.53" in text and f"- SkyJEPA (best of search) / SkyJEPA (paper's weight): {mean(20, 8, 10):.3f} (" in text
     good = path.read_bytes()
@@ -870,8 +871,8 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path):
         with pytest.raises(RuntimeError, match="other code"):
             report()
         undo()
-    search(9, broken=(9, 4, 5))
-    assert "Lowest error: weight 0.02, rate 0.005." in nb.report(str(out), {"real": (file, cfg)}, nb.QUEUE[:2])
+    search(9, broken=(9, 4, 12))
+    assert "Lowest error: weight 9.77e-06, rate 0.005, SIGReg on the predicted latents (as in the paper)." in nb.report(str(out), {"real": (file, cfg)}, nb.QUEUE[:2])
 
 
 def test_early_weights_are_reported(nb):
@@ -1077,15 +1078,15 @@ def test_the_search_decides_what_is_trained_next(nb, sim, tmp_path, monkeypatch)
     assert nb.search_rows("real", TINY, data, out) is None                                    # one half is not enough
     run(nb.SEARCHES[0], nb.SKY)
     rows = nb.search_rows("real", TINY, data, out)
-    assert [r["pair"] for r in rows] == nb.GRID and len({r["error"] for r in rows}) == 13 and not any(r["out"] for r in rows)
+    assert [r["tried"] for r in rows] == nb.GRID and len({r["error"] for r in rows}) == 16 and not any(r["out"] for r in rows)
     for name in nb.SEARCHES:
-        assert info(name, nb.SKY)["check_errors"] == [rows[nb.GRID.index(pair)]["error"] for pair in nb.HALF[name]]
-    best = min(range(13), key=lambda i: rows[i]["error"])
+        assert info(name, nb.SKY)["check_errors"] == [rows[nb.GRID.index(tried)]["error"] for tried in nb.HALF[name]]
+    best = min(range(16), key=lambda i: rows[i]["error"])
     assert nb.winner(rows) == best
     for r in rows:                                                                            # the parts of the loss add up to it
-        assert r["end"] == pytest.approx(r["seen"]["prediction"] + r["pair"][0] * r["seen"]["sigreg"], rel=1e-4) and 1 <= r["seen"]["rank"] <= 16
+        assert r["end"] == pytest.approx(r["seen"]["prediction"] + r["tried"][0] * r["seen"]["sigreg"], rel=1e-4) and 1 <= r["seen"]["rank"] <= 16
     run(nb.FOUND, nb.SKY), run("starting point", nb.START), run("starting point", nb.RESTART)
-    picked = dict(last=True, lam=nb.GRID[best][0], peak=nb.GRID[best][1])
+    picked = dict(last=True, **dict(zip(("lam", "peak", "on"), nb.GRID[best])))
     assert info(nb.FOUND, nb.SKY)["setting"] == info("starting point", nb.START)["setting"] == picked and info("starting point", nb.RESTART)["setting"] == dict(last=True, peak=picked["peak"])
     again, _, _ = nb.train_model(nb.SKY, data, TINY, [0, 1], log=lambda s: None, **picked)            # what was trained is what the search found
     mine = nb.score({i: (lambda q, m=m: m(q["X"], q["U"])) for i, m in enumerate(again)}, data["sets"]["val"]["as flown"], "cpu")
@@ -1094,7 +1095,7 @@ def test_the_search_decides_what_is_trained_next(nb, sim, tmp_path, monkeypatch)
     run(nb.FOUND, nb.SKY)
     assert said == ["real, best of search, SkyJEPA: already done"]
     assert nb.winner([{**r, "out": "it broke" if i == best else ""} for i, r in enumerate(rows)]) != best
-    with pytest.raises(RuntimeError, match="no pair"):
+    with pytest.raises(RuntimeError, match="no setting"):
         nb.winner([{**r, "out": "it broke"} for r in rows])
 
 
@@ -1108,6 +1109,11 @@ def test_the_parts_of_the_jepa_loss(nb, sim):
         prediction, sig, spread, target_spread, missed, cov = nb.jepa_parts(world, X, U, A)
         health = nb.latent_health(world, X, U)
         close(nb.jepa_loss(world, X, U, A, 0.7), prediction + 0.7 * sig)
+        close(sig, nb.sigreg(world.rollout(X, U), A))
+        ours = nb.jepa_parts(world, X, U, A, "encoded")
+        close(ours[1], nb.sigreg(world.encode_x(X)[:, 1:], A))                                # our change moves SIGReg to the targets, and nothing else
+        close(nb.jepa_loss(world, X, U, A, 0.7, "encoded"), prediction + 0.7 * ours[1])
+        assert ours[1] != sig and all(torch.equal(a, b) for i, (a, b) in enumerate(zip(ours, nb.jepa_parts(world, X, U, A))) if i != 1)
         assert [spread.item(), missed.item(), nb.effective_rank(cov)] == pytest.approx([health["spread"], health["missed"], health["rank"]], rel=1e-3)
         close(target_spread, world.encode_x(X)[:, -1].std(0).mean())
         for p in (*world.gru.parameters(), world.head.weight):
@@ -1223,8 +1229,8 @@ def test_the_ten_seeds_wait_for_both_halves_of_the_search(nb, no_report, tmp_pat
     (tmp_path / "stub.py").write_text("""import json, os, re, sys, time
 j = json.loads(sys.argv[1])
 place = lambda v: f"{j['out']}/{j['kind']}/" + "__".join(re.sub("[^a-zA-Z0-9]+", "_", name) for name in (v, j["model"]))
-halves = [os.path.exists(place(f"search, half {i}") + "/result.pt") for i in (1, 2)]
-if j["variant"] == "search, half 2" and not os.path.exists(j["out"] + "/tried"):
+halves = [os.path.exists(place(f"search, {i} latents") + "/result.pt") for i in ("predicted", "encoded")]
+if j["variant"] == "search, encoded latents" and not os.path.exists(j["out"] + "/tried"):
     open(j["out"] + "/tried", "w").close()
     sys.exit("RuntimeError: a passing fault")
 if j["variant"] == "best of search" and not all(halves):
