@@ -21,13 +21,16 @@
 #
 # **What the trained models of that run show:**
 #
-# - The mistake probably did not decide the result. In `main`, four seeds happened to keep late weights and six early ones.
-#   Their errors are the same: 0.569 m and 0.564 m.
-# - With the paper's weight, SkyJEPA predicts its own latents well: it misses only 8 to 10% of their variance after 1 s. But a
-#   straight-line readout finds less about the drone in them than in the latents of an untrained network.
-# - With the larger weights, SIGReg drowns the prediction: most seeds predict their own latents worse than a constant would.
-# - In a small trial on a laptop, SIGReg on the *encoded* latents, instead of the predicted ones, let the latents keep more about
-#   the drone. That is only a hint, so the search below tries both.
+# - What the mistake changed is not known, because the late weights are gone. The setting it hardly touched is `paper's weight`:
+#   every seed kept weights of update 12,000 to 24,000, and its error, 0.592 m, is the highest of the three.
+# - With that weight, SkyJEPA predicts its own latents well: 1 s ahead it misses 8 to 10% of their variance. A straight-line
+#   readout finds less about the drone's velocity and acceleration in them than in the latents of an untrained network, but
+#   far more about its heading. Heading changes slowly, so it is easy to predict, and it does not help to predict forces.
+# - With the two larger weights, 18 of 20 seeds predict their own latents worse than a constant would. Most of these seeds kept
+#   early weights, so this describes the mistake as much as the weight.
+# - In a small trial on a laptop (batch 128, 700 updates, one or two seeds), SIGReg on the *encoded* latents, instead of the
+#   predicted ones, let a straight-line readout find more of the change in velocity: 25% of its variance against 1%, at weight
+#   0.32. That is only a hint, so this run tests it.
 #
 # **How to run.** It needs a GPU with about 16 GB of memory. The first half hour checks everything; wait for **READY TO LEAVE**
 # and read its time estimate. Every session continues where the last one stopped.
@@ -40,8 +43,7 @@
 #   disconnects, choose Run all again.
 # - **Anywhere else:** put the earlier results next to the notebook and run all cells.
 #
-# *The earlier results* are the folder `real-6_full` of the run of 22 December. Without them, its seven entries are trained
-# here, which takes far longer.
+# *The earlier results* are `earlier_results.zip`: the folder `real-6_full` of the run of 22 December, without its simulated flights.
 
 # %% [markdown]
 # ## What is compared
@@ -59,7 +61,8 @@
 # | **Direct, restarted** | the control for *JEPA start*: the same two stages and learning rates, but both on the state error |
 # | **Predictive** | no physics: predicts the change in state and feeds it back |
 #
-# **The paper's own claim is a different one:** SkyJEPA beat *Predictive*, and *Reconstruction* by 7%, in simulation. It has no
+# **The paper's own claim is a different one:** in its Table III, SkyJEPA has a mean position
+# error of 1.43 m, *Reconstruction* 1.53 m and *Predictive* 8.80 m. It has no
 # comparison with *Direct*.
 #
 # These are whole recipes. SkyJEPA and Direct differ in their loss, in what stays frozen and in their schedule, so a gap
@@ -72,26 +75,30 @@
 #
 # **The plan.** Points marked with a star changed on 23 December.
 #
-# - **The one main question:** is SkyJEPA better than Direct on real flights, in position error (RMSE) 0.5 s ahead, on the
-#   validation recordings?
-# - **The main question compares one pair (\*):** `best of search` for SkyJEPA against Direct at the learning rate, 5e-3 or
-#   2e-3, that did best on the *check* flights. Those flights are separate from the validation flights. Ten seeds each. The
-#   other SkyJEPA rows of 22 December are shown, but they cannot win.
-# - **The search (\*):** one seed for each of sixteen settings: eight with SIGReg on the predicted latents, as in the paper, and
-#   eight with SIGReg on the encoded latents, our change. They differ in SIGReg weight and highest learning rate, and include the
-#   paper's SIGReg exactly as printed. The setting with the lowest error on the check flights is trained again with ten new
-#   seeds. If that is one of ours, the answer is about JEPA with our change, and the report says so. One seed cannot rank
-#   settings that are close, so this is a screening, not proof that no better setting exists.
-# - SkyJEPA gets sixteen tries and Direct two. That favours SkyJEPA, on purpose.
-# - **Kept weights (\*):** the first stage of the search, of `best of search` and of both `starting point` models keeps its
-#   final weights. If a seed of `best of search` breaks before the end of that stage, there is no verdict. Every stage that
+# - **Two main questions (\*),** both about position error (RMSE) 0.5 s ahead on the validation recordings of real flights:
+#   1. Is SkyJEPA, with the paper's loss, better than Direct?
+#   2. Is JEPA with our change, SIGReg on the encoded latents, better than Direct?
+# - **Who competes (\*):** `best of search, predicted latents` and `best of search, encoded latents`, each against Direct at the
+#   learning rate, 5e-3 or 2e-3, that did best on the *check* flights. Those flights are separate from the validation flights.
+#   Ten seeds each. The other SkyJEPA rows of 22 December are shown, but they do not compete. Direct's two rates are nearly
+#   equal, so the report also compares with each of them.
+# - **The search (\*):** one seed for each of eight settings for each question: SIGReg weights from 0.002 to 5.12 and two
+#   highest learning rates. One uses the paper's coefficient without our batch factor. The setting with the lowest error on the check flights, where
+#   every recording counts the same, is trained again with ten new seeds. One seed cannot rank settings that are close, and seven
+#   check recordings are few, so this is a screening, not proof that no better setting exists.
+# - **What we expect, written down before the run:** Direct wins question 1 clearly. All SkyJEPA settings of 22 December had 0.49 to
+#   0.53 m on the check flights, an untrained network 0.51 m and Direct 0.22 m. For question 2 we only have a hint from a small trial.
+# - **Did the correction help?** That is judged by `best of search` against the untrained control, not by the main questions.
+# - JEPA gets eight tries for each question and Direct two. That usually favours JEPA, on purpose.
+# - **Kept weights (\*):** the first stage of the searches, of both `best of search` entries and of both `starting point` models
+#   keeps its final weights. If a seed of a `best of search` entry breaks before the end of that stage, there is no verdict. Every stage that
 #   trains on the state error keeps the best of ten checks, except the first stage of *Direct, restarted*, which has to match
 #   its partner.
 # - The answer is the geometric mean, over seeds, of the ratio of the two errors, with a 95% interval. It gets a verdict only
 #   when both sides are finished with ten seeds. A ratio between 0.952 and 1.05 counts as no meaningful difference; that
 #   limit is a convention, not a safety requirement.
 # - **What this can settle:** with one drone and 14 validation recordings, expect intervals of roughly ±10 to 20%. Only a
-#   large effect can be settled. The paper's own gain over its closest rival is 7%, so "not settled" is a likely answer there.
+#   large effect can be settled. The paper's own gain over its closest rival is about 6.5%, so "not settled" is a likely answer there.
 # - Everything else is exploratory. It gets 95% intervals, without a correction for the number of comparisons and without
 #   verdicts.
 # - The horizon is 0.5 s because our physics models, tested before any training, already lose the real drone's attitude by
@@ -106,7 +113,7 @@
 # | Kernel size and latent size | not stated; "about 9K" parameters | 5 and 16, which give 9,104 |
 # | Last layer of the state encoder | not stated | linear, so latents can be negative |
 # | SIGReg scale | Eq. 10 to 12 have no batch factor | multiplied by 2,048, as in the [LeJEPA code](https://github.com/rbalestr-lab/lejepa). In our short trials the latents collapsed without it |
-# | SIGReg weight | 0.02; Eq. 9 sums over latent dimensions | 0.32 in `main`: the LeJEPA code averages over dimensions, and its 0.02 corresponds to 0.32 here. The search tries 0.002 to 5.12, and the printed form, which is 0.02 / 2,048 here |
+# | SIGReg weight | 0.02; Eq. 9 sums over latent dimensions | 0.32 in `main`: the LeJEPA code averages over dimensions, and its 0.02 corresponds to 0.32 here. The search tries 0.002 to 5.12, and the paper's coefficient without the batch factor, which is 0.02 / 2,048 here |
 # | Training length | 50 epochs, and a schedule of 24,000 updates; an epoch is not defined | the 24,000-update schedule |
 # | History | 10 steps, called 0.5 s; Eq. 7 has 11 | 10 states, which span 0.45 s |
 # | Position input | position is part of the state | measured from the last state of each window, for every model |
@@ -116,7 +123,7 @@
 # | Predictive baseline | details not stated | trained on 20-step rollouts; its rotations stay valid by construction |
 # | Probe | an MLP; width and schedule not stated | 3 layers, width 64; Adam, 1e-3 to 1e-5 |
 # | Latents that SIGReg looks at | the predicted ones | the predicted ones; half of the search tries the encoded ones |
-# | Random directions of SIGReg | number not stated; "not highly sensitive" to it | 16 for each of the 20 prediction steps, drawn anew for every update: 320 in all. The LeJEPA code uses 256 |
+# | Random directions of SIGReg | number not stated; "not highly sensitive" to it | 16 for each of the 20 prediction steps, drawn anew for every update: 320 in all. LeJEPA's minimal example uses 256 |
 # | Forces used by step k | Eq. 14 to 16 mix two index conventions; Fig. 3 | the latent predicted for step k+1 drives the move from k to k+1 |
 
 # %%
@@ -685,9 +692,10 @@ class Decoder(nn.Module):
 # Part 6 of 10: training
 SKY, REC, UNTRAINED, DIRECT = "SkyJEPA", "Reconstruction + probe", "Untrained encoder + probe", "Direct + probe"
 START, RESTART, PREDICTIVE = "JEPA start", "Direct, restarted", "Predictive"
-SEARCHES, FOUND = ("search, predicted latents", "search, encoded latents"), "best of search"
-HALF = {SEARCHES[0]: [(lam, peak, "predicted") for lam, peak in ((0.02 / 2048, 5e-3), (0.002, 5e-3), (0.02, 5e-3), (0.1, 5e-3), (0.32, 5e-3), (0.02, 1e-3), (0.1, 1e-3), (0.32, 1e-3))],
-        SEARCHES[1]: [(lam, peak, "encoded") for peak in (5e-3, 1e-3) for lam in (0.1, 0.32, 1.28, 5.12)]}       # SIGReg weight, highest learning rate, and the latents that SIGReg looks at
+SEARCHES = "search, predicted latents", "search, encoded latents"
+FOUND, OURS = "best of search, predicted latents", "best of search, encoded latents"
+HALF = {name: [(lam, 5e-3, on) for lam in rates] + [(lam, 1e-3, on) for lam in (0.1, 0.32)] for name, on, rates in (                   # SIGReg weight, highest learning rate, and the latents that SIGReg looks at
+    (SEARCHES[0], "predicted", (0.02 / 2048, 0.002, 0.02, 0.1, 0.32, 1.28)), (SEARCHES[1], "encoded", (0.002, 0.02, 0.1, 0.32, 1.28, 5.12)))}
 GRID = [tried for half in HALF.values() for tried in half]
 VARIANTS = {                                               # settings that differ from train_model's defaults
     "main": {},
@@ -695,22 +703,24 @@ VARIANTS = {                                               # settings that diffe
     "heavier weight": dict(lam=1.28),
     "gentler rate": dict(peak=2e-3),
     **{name: dict(lam=[t[0] for t in half], peak=[t[1] for t in half], on=half[0][2], last=True) for name, half in HALF.items()},
-    FOUND: dict(last=True),                                # and what the search finds
-    "starting point": dict(last=True),                     # the same for JEPA start, and the same learning rate for its control
+    FOUND: dict(last=True, on="predicted"),                # and the weight and learning rate that its half of the search finds
+    OURS: dict(last=True, on="encoded"),
+    "starting point": dict(last=True),                     # and the best of the whole search for JEPA start, with the same learning rate for its control
     "no physics": {},
     "little data": dict(share=0.2),
     "paper's step": dict(order=1),
 }
-NEEDS_SEARCH = {(FOUND, SKY): ("lam", "peak", "on"), ("starting point", START): ("lam", "peak", "on"), ("starting point", RESTART): ("peak",)}       # what these entries take from it
-SETTINGS = {SKY: (FOUND,), DIRECT: ("main", "gentler rate")}         # what competes for the main question
+NEEDS_SEARCH = {(FOUND, SKY): (SEARCHES[:1], ("lam", "peak")), (OURS, SKY): (SEARCHES[1:], ("lam", "peak")),                       # which searches an entry waits for, and what it takes from them
+                ("starting point", START): (SEARCHES, ("lam", "peak", "on")), ("starting point", RESTART): (SEARCHES, ("peak",))}
+SETTINGS = {DIRECT: ("main", "gentler rate")}              # the better one, on the check flights, competes
 
 
 def seeds_of(kind, variant, cfg):
-    """The repeats of an entry: ten for the main question, five for everything else. The search trains one copy per setting, all
+    """The repeats of an entry: ten for the two main questions, five for everything else. The search trains one copy per setting, all
     from one seed that is used nowhere else."""
     if variant in SEARCHES:
         return [100] * len(HALF[variant])
-    return list(range(min(cfg["seeds"], 10 if kind == "real" and variant in (FOUND, "main", "gentler rate", "paper's weight", "heavier weight") else 5)))
+    return list(range(min(cfg["seeds"], 10 if kind == "real" and variant in (FOUND, OURS, "main", "gentler rate", "paper's weight", "heavier weight") else 5)))
 
 
 def smaller(data, share):
@@ -953,7 +963,7 @@ def train(name, objective, weights, learn, data, steps, batch, rates, seeds, rec
             for key, p in team.learned.items():
                 st["best_params"][key][better] = p.detach().cpu()[better]
             st["best"] = torch.where(better, check, st["best"])
-            st["curve"].append((done, mean.tolist(), check.tolist(), team.watch(*fixed)))
+            st["curve"].append((done, mean.tolist(), check.tolist(), {**team.watch(*fixed), "sound": sound.tolist()}))
             total = torch.zeros_like(total)
             log(f"  {name}: update {done:6d}/{steps}  loss {mean.median():.4g}  check {check.median():.4g} (middle of {S} seeds)  about {(now - t0) / (done - begin) * (steps - done) / 60:.1f} min left"
                 + ("" if sound.all() else f"  WARNING: seeds {[s for s, ok in zip(seeds, sound) if not ok]} are not finite; their last good check counts"))
@@ -977,7 +987,7 @@ def train(name, objective, weights, learn, data, steps, batch, rates, seeds, rec
 def kept_update(curve, i, last=False):
     """The update whose weights seed i kept in a stage: its lowest finite check or, with last=True, its last finite one. 0: none was
     finite, and it kept its starting weights."""
-    fine = [(c[2][i], c[0]) for c in curve if math.isfinite(c[1][i]) and math.isfinite(c[2][i])]
+    fine = [(c[2][i], c[0]) for c in curve if (c[3]["sound"][i] if len(c) > 3 else math.isfinite(c[1][i]) and math.isfinite(c[2][i]))]
     return 0 if not fine else fine[-1][1] if last else min(fine)[1]
 
 
@@ -1327,6 +1337,12 @@ def group_sums(e, group):
     return add(e.double() ** 2), add(torch.ones(len(e), dtype=torch.float64))
 
 
+def typical_rmse(e, group):
+    """Geometric mean over the recordings of each recording's RMSE, so that no recording counts more than another."""
+    ss, c = group_sums(e, group)
+    return (ss / c).clamp(min=1e-24).log().mean().div(2).exp().item()
+
+
 def interval(e, group, n=2000):
     """95% interval of an RMSE, resampling whole vehicles or recordings."""
     ss, c = group_sums(e, group)
@@ -1378,11 +1394,18 @@ def verdict(low, high, margin=1.05):
 
 
 BEST = "best setting"
-CONTRASTS = (                                              # (variant, model) against (variant, model); the first one, on real flights, is the main question
+CONTRASTS = (                                              # (variant, model) against (variant, model); the first two, on real flights, are the main questions
     ((FOUND, SKY), (BEST, DIRECT)),
+    ((OURS, SKY), (BEST, DIRECT)),
+    ((OURS, SKY), (FOUND, SKY)),
+    ((FOUND, SKY), ("gentler rate", DIRECT)),
+    ((OURS, SKY), ("gentler rate", DIRECT)),
+    ((FOUND, SKY), ("main", DIRECT)),
+    ((OURS, SKY), ("main", DIRECT)),
     ((FOUND, SKY), ("main", REC)),
+    ((OURS, SKY), ("main", REC)),
     ((FOUND, SKY), ("main", UNTRAINED)),
-    ((FOUND, SKY), ("paper's weight", SKY)),
+    ((OURS, SKY), ("main", UNTRAINED)),
     (("paper's weight", SKY), ("main", DIRECT)),
     (("paper's weight", SKY), ("main", UNTRAINED)),
     (("main", REC), ("main", DIRECT)),
@@ -1390,7 +1413,12 @@ CONTRASTS = (                                              # (variant, model) ag
     (("starting point", START), ("starting point", RESTART)),
     (("starting point", START), ("main", DIRECT)),
     ((FOUND, SKY), ("no physics", PREDICTIVE)),
+    ((OURS, SKY), ("no physics", PREDICTIVE)),
 )
+
+
+QUESTIONS = {CONTRASTS[0]: ("1. SkyJEPA with the paper's loss: is it better than Direct on real flights?", "SkyJEPA"),
+             CONTRASTS[1]: ("2. JEPA with our change, SIGReg on the encoded latents: is it better than Direct on real flights?", "JEPA with our change")}
 
 
 def best_setting(runs, model):
@@ -1424,12 +1452,13 @@ def table(errors, group):
 # | --- | --- | --- | --- |
 # | `search, predicted latents` | which SIGReg weight and learning rate suit the paper's loss? | SkyJEPA, eight settings | 1 each |
 # | `search, encoded latents` | the same, with SIGReg on the encoded latents | SkyJEPA, eight settings | 1 each |
-# | `best of search` | the main question | SkyJEPA | 10 |
-# | `starting point` | is JEPA a good start for end-to-end training? Both models use the learning rate from the search | JEPA start; Direct, restarted | 5 |
+# | `best of search, predicted latents` | main question 1 | SkyJEPA | 10 |
+# | `best of search, encoded latents` | main question 2 | JEPA with our change | 10 |
+# | `starting point` | is JEPA a good start for end-to-end training? Both use the learning rate of the best setting of all, which was chosen for frozen latents, not for this | JEPA start; Direct, restarted | 5 |
 # | `no physics` | how good is the paper's other rival, a model without any physics? | Predictive | 5 |
 #
 # Kept from the run of 22 December, ten seeds each: `main` (SkyJEPA, Direct, Reconstruction, Untrained), `paper's weight` and
-# `heavier weight` (SkyJEPA), and `gentler rate` (Direct). If that run is not found, they are trained here.
+# `heavier weight` (SkyJEPA), and `gentler rate` (Direct). If that run is not found, the notebook stops, unless `TRAIN_MISSING` is on.
 #
 # An entry is one model with all its seeds. The code can also run the simulated flights and other variants, but they are not on
 # this list.
@@ -1464,7 +1493,7 @@ def entry_folder(out, kind, variant, model):
 
 def prepare(kind, cfg, path, device, zip_path=None, log=print):
     """Make or read the flights, score the untrained methods for every data share, and save it all to one file.
-    The test sets go to a separate file that nothing here opens."""
+    The test sets go to a separate file. Nothing here scores or prints them."""
     data = simulated_data(cfg, device=device, log=log) if kind == "simulated" else real_data(fetch_real(zip_path, log), log)
     data["id"] = fingerprint(data["X"], torch.nan_to_num(data["U"]), data["starts"], data["group"], data["stride"], data["mass"],
                              *[v for which in sorted(data["sets"]) for w in data["sets"][which].values() for v in w.values()])
@@ -1530,31 +1559,32 @@ def setting_of(kind, variant, model, cfg, data, out):
     """The settings of an entry that differ from train_model's defaults, or None if they need the search and it is not finished."""
     if (variant, model) not in NEEDS_SEARCH:
         return VARIANTS[variant]
-    rows = search_rows(kind, cfg, data, out)
-    return {**VARIANTS[variant], **{k: v for k, v in zip(("lam", "peak", "on"), rows[winner(rows)]["tried"]) if k in NEEDS_SEARCH[variant, model]}} if rows else None
+    names, keys = NEEDS_SEARCH[variant, model]
+    rows = search_rows(kind, cfg, data, out, names)
+    return {**VARIANTS[variant], **{k: v for k, v in zip(("lam", "peak", "on"), rows[winner(rows)]["tried"]) if k in keys}} if rows else None
 
 
-def search_rows(kind, cfg, data, out):
-    """One row for every setting in GRID, in that order, or None until both halves of the search are finished."""
-    rows = {}
-    for name in SEARCHES:
+def search_rows(kind, cfg, data, out, names=SEARCHES):
+    """One row for every setting of these searches, in the order of GRID, or None until they are finished."""
+    rows = []
+    for name in names:
         if not (entry := finished(kind, name, SKY, cfg, data, out)):
             return None
         first, probe = (entry[1]["curves"][stage] for stage in ("stage 1", "probe"))
         for i, tried in enumerate(HALF[name]):
             why = ("the first stage broke" if kept_update(first, i, last=True) != first[-1][0] else "the probe was never finite" if not kept_update(probe, i)
                    else "" if math.isfinite(entry[1]["check_errors"][i]) else "its rollouts were lost")
-            rows[tried] = dict(tried=tried, error=entry[1]["check_errors"][i], out=why, lowest=kept_update(first, i), end=first[-1][2][i], health=entry[1]["health"][i], seen={k: v[i] for k, v in first[-1][3].items()})
-    return [rows[tried] for tried in GRID]
+            rows.append(dict(tried=tried, error=entry[1]["check_errors"][i], typical=entry[1]["check_typical"][i], out=why, lowest=kept_update(first, i), end=first[-1][2][i], health=entry[1]["health"][i], seen={k: v[i] for k, v in first[-1][3].items()}))
+    return rows
 
 
 def winner(rows):
-    """The place of the best setting: the lowest position error on the check flights among the copies that trained to the end. The
-    validation flights play no part."""
+    """The place of the best setting: the lowest position error on the check flights, where every recording counts the same, among
+    the copies that trained to the end. The validation flights play no part."""
     fit = [i for i, row in enumerate(rows) if not row["out"]]
     if not fit:
         raise RuntimeError("no setting of the search trained to the end")
-    return min(fit, key=lambda i: rows[i]["error"])
+    return min(fit, key=lambda i: rows[i]["typical"])
 
 
 def finished(kind, variant, model, cfg, data, out):
@@ -1564,6 +1594,16 @@ def finished(kind, variant, model, cfg, data, out):
         return None
     who = [identity(kind, variant, model, cfg, data, setting, by) for by in ((None, EARLIER) if (kind, variant, model) in KEPT else (None,))]
     return read_entry(entry_folder(out, kind, variant, model), who, seeds_of(kind, variant, cfg), data)
+
+
+def weights_fit(folder, info):
+    """Whether the trained weights behind a result are there, undamaged, and from the same training as the result. Without them a
+    result cannot be confirmed on the test flights."""
+    for stage, curve in info["curves"].items():
+        path = f"{folder}/{re.sub('[^a-z0-9]+', '_', stage)}.pt"
+        if not os.path.exists(path) or not sound(path) or json.dumps(load_file(path)["curve"]) != json.dumps(curve):
+            return False
+    return True
 
 
 def run_one(kind, variant, model, data, physics, cfg, out, log):
@@ -1576,11 +1616,13 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
         raise RuntimeError("this entry needs the result of the search, which is not finished")
     copies = [f"weight {lam:.3g}, rate {peak:g}" for lam, peak, _ in HALF[variant]] if variant in SEARCHES else [f"seed {s}" for s in seeds]
     os.makedirs(folder, exist_ok=True)
-    log(f"{kind}, {variant}, {model}: start, {len(seeds)} {'settings' if variant in SEARCHES else 'seeds'} at once" + (f"; from the search: {({k: setting[k] for k in NEEDS_SEARCH[variant, model]})}" if (variant, model) in NEEDS_SEARCH else ""))
+    log(f"{kind}, {variant}, {model}: start, {len(seeds)} {'settings' if variant in SEARCHES else 'seeds'} at once" + (f"; from the search: {({k: setting[k] for k in NEEDS_SEARCH[variant, model][1]})}" if (variant, model) in NEEDS_SEARCH else ""))
     t0, device = time.time(), data["X"].device
     trained, curves, health = train_model(model, data, cfg, seeds, folder, log=log, **setting)
     known, errors = physics[setting.get("share", 1.0)], {}
-    judge = score({name: (lambda q, m=m: m(q["X"], q["U"])) for name, m in zip(copies, trained)}, next(iter(data["sets"]["check"].values())), device)
+    held = next(iter(data["sets"]["check"].values()))
+    judge = score({name: (lambda q, m=m: m(q["X"], q["U"])) for name, m in zip(copies, trained)}, held, device)
+    check_typical = [typical_rmse(judge[name][0][:, at(MAIN[kind])], held["group"]) for name in copies]
     check_errors = [rmse(judge[name][0][:, at(MAIN[kind])]) for name in copies]
     check_error = sum(check_errors) / len(check_errors)
     log(f"{kind}, {variant}, {model}: position error on the check flights, {MAIN[kind]:g} s ahead: {check_error:.4g} m on average; " + "; ".join(f"{name}: {e:.4g}" for name, e in zip(copies, check_errors)))
@@ -1589,7 +1631,7 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
         errors[name] = torch.stack(list(each.values()))
         log(f"{kind}, {variant}, {name}\n{table({**each, **known[name]}, w['group'])}")
     info = dict(identity=identity(kind, variant, model, cfg, data, setting), version=VERSION, code=CODE, kind=kind, variant=variant, model=model, setting=setting, seeds=seeds, config=cfg,
-                data=data["id"], health=health, curves=curves, check_error=check_error, check_errors=check_errors,
+                data=data["id"], health=health, curves=curves, check_error=check_error, check_errors=check_errors, check_typical=check_typical,
                 minutes=(time.time() - t0) / 60, parameters=sum(p.numel() for p in trained[0].parameters()), device=torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
                 torch=str(torch.__version__))
     with open(f"{folder}/result.json", "w") as fh:         # for people; the notebook itself reads only result.pt
@@ -1606,13 +1648,14 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
 
 # %%
 # Part 10 of 10: the list, the report, and running it
-QUEUE = [*(("real", name, SKY) for name in SEARCHES), ("real", FOUND, SKY), ("real", "starting point", START), ("real", "starting point", RESTART), ("real", "no physics", PREDICTIVE)]
-MAIN_ENTRIES = [("real", v, m) for m, variants in SETTINGS.items() for v in variants]
+QUEUE = [*(("real", name, SKY) for name in SEARCHES), ("real", FOUND, SKY), ("real", OURS, SKY), ("real", "starting point", START), ("real", "starting point", RESTART), ("real", "no physics", PREDICTIVE)]
+MAIN_ENTRIES = [("real", FOUND, SKY), ("real", OURS, SKY), *(("real", v, DIRECT) for v in SETTINGS[DIRECT])]
+DRAWS = "5ac03c22a17b307a"                             # the starting weights and batches of 22 December, see draws
 
 
 def blocked(entry, unfinished):
-    """Whether an entry has to wait for the search."""
-    return entry[1:3] in NEEDS_SEARCH and any(q[1] in SEARCHES for q in unfinished)
+    """Whether an entry has to wait for a search."""
+    return entry[1:3] in NEEDS_SEARCH and any(q[1] in NEEDS_SEARCH[entry[1:3]][0] for q in unfinished)
 
 
 def plan(queue, hours, n):
@@ -1629,7 +1672,17 @@ def plan(queue, hours, n):
 
 def already(folder):
     """How many updates of an unfinished entry are saved in its folder."""
-    return sum(max(0, progress(f"{folder}/{name}")) for name in os.listdir(folder) if name.endswith((".pt", ".pt.part")) and name != "result.pt") if os.path.isdir(folder) else 0
+    done = {}
+    for name in os.listdir(folder) if os.path.isdir(folder) else ():
+        if name.endswith((".pt", ".pt.part")) and name != "result.pt":
+            stage = name.split(".")[0]
+            done[stage] = max(done.get(stage, 0), progress(f"{folder}/{name}"))
+    return sum(done.values())
+
+
+def draws(stats):
+    """A hash of the starting weights and the first batches of the ten seeds. They come from torch's random numbers on the CPU."""
+    return fingerprint(*stacked(lambda: Probed(stats), range(10)).values(), *drawn(range(10), 0, 1_000_000, 64))
 
 
 def look_for(name, places, work):
@@ -1644,17 +1697,21 @@ def look_for(name, places, work):
             elif entry.is_dir() and depth > 0:
                 todo.append((entry.path, depth - 1, zips))
             elif zips and entry.name.endswith(".zip") and zipfile.is_zipfile(entry.path):
-                with zipfile.ZipFile(entry.path) as z:
-                    if any(name in member.split("/")[:-1] for member in z.namelist()):
-                        box = f"{work}/unpacked_{fingerprint(entry.path)}"
-                        z.extractall(box)
-                        todo.append((box, 3, False))
+                try:
+                    with zipfile.ZipFile(entry.path) as z:
+                        if any(name in member.split("/")[:-1] for member in z.namelist()):
+                            box = f"{work}/unpacked_{fingerprint(entry.path, entry.stat().st_size, entry.stat().st_mtime_ns)}"
+                            z.extractall(box)
+                            todo.append((box, 3, False))
+                except Exception as err:                   # a damaged zip file can fail in many ways
+                    print(f"WARNING: {entry.path} cannot be unpacked: {err}")
     return found
 
 
 def bring_over(old, out):
     """Copy the flights and the entries in KEPT from the earlier run's folder into out. A sound file in out stays, a damaged one is
-    replaced, and damaged files of the old folder are left there. Nothing is taken unless out uses the same flights."""
+    replaced, and damaged files of the old folder are left there. Nothing is taken unless out uses the same flights, and an entry
+    that out trained itself is left alone."""
     def take(rel):
         if os.path.exists(f"{out}/{rel}") and sound(f"{out}/{rel}"):
             return True
@@ -1668,6 +1725,8 @@ def bring_over(old, out):
         return
     for q in KEPT:
         rel = os.path.relpath(entry_folder(out, *q), out).replace(os.sep, "/")
+        if not take(f"{rel}/result.pt") or not os.path.exists(f"{old}/{rel}/result.pt") or load_file(f"{out}/{rel}/result.pt")["info"] != load_file(f"{old}/{rel}/result.pt")["info"]:
+            continue
         for name in sorted(os.listdir(f"{old}/{rel}")) if os.path.isdir(f"{old}/{rel}") else ():
             if name.endswith((".pt", ".json", ".txt")):
                 take(f"{rel}/{name}")
@@ -1680,7 +1739,7 @@ def kept_early(curve):
 
 def report(out, prepared, queue):
     """Markdown: every finished entry of the list, averaged over seeds, and the comparisons that were fixed in advance."""
-    text, answer = [], "**The main question has no answer yet.**"
+    text, answers = [], {}
     for kind in dict.fromkeys(k for k, _, _ in queue):
         if kind not in prepared:
             continue
@@ -1692,17 +1751,22 @@ def report(out, prepared, queue):
                 runs[v, m] = found
         missing = [", ".join(e) for e in wanted if e not in runs]
         text += ["", f"## {kind.capitalize()} flights", "", f"Finished: {len(runs)} of {len(wanted)} entries." + (f" **Missing: {'; '.join(missing)}.**" if missing else "")]
+        if loose := [f"{m} ({v})" for (v, m), (_, info) in runs.items() if not weights_fit(entry_folder(out, kind, v, m), info)]:
+            text.append(f"**The trained weights of {', '.join(loose)} are missing or belong to another training.** These results cannot be confirmed on the test flights.")
+        if any(info["code"] == EARLIER[1] for _, info in runs.values()) and draws(data["stats"][1.0]) != DRAWS:
+            text.append("**This machine draws other random numbers than the one of 22 December.** Equal seeds of the two runs do not share their starting weights and batches.")
         for name in SEARCHES:
             runs.pop((name, SKY), None)                    # its copies differ in their settings, so they are not averaged
-        picked = ""
-        if tried := search_rows(kind, cfg, data, out) if kind == "real" else None:
-            top = winner(tried)
-            named = lambda t: f"weight {t[0]:.3g}, rate {t[1]:g}, SIGReg on the {t[2]} latents" + (" (our change to the paper's loss)" if t[2] == "encoded" else " (as in the paper)")
-            picked = named(tried[top]["tried"])
-            text += ["", f"**The search** for SkyJEPA's SIGReg weight, its learning rate and the latents that SIGReg looks at: one seed for each setting, judged on the check flights. Lowest error: {picked}. With one seed each, settings within a few percent of each other are not really ranked.", "",
-                     f"| SIGReg on | SIGReg weight | highest learning rate | position on the check flights, {MAIN[kind]:g} s (m) | lowest JEPA loss at update | JEPA loss at the end | prediction error | SIGReg | latent spread | target spread | variance missed | effective rank of 16 |", "| --- |" + " --- |" * 11]
+        picked = {}
+        for name, entry in zip(SEARCHES, (FOUND, OURS)) if kind == "real" else ():
+            if not (tried := search_rows(kind, cfg, data, out, (name,))):
+                continue
+            top, on = winner(tried), HALF[name][0][2]
+            picked[entry] = f"weight {tried[top]['tried'][0]:.3g}, rate {tried[top]['tried'][1]:g}, SIGReg on the {on} latents"
+            text += ["", f"**The search with SIGReg on the {on} latents** ({'as in the paper' if on == 'predicted' else 'our change'}): one seed for each setting, judged on the check flights, where every recording counts the same. Best: {picked[entry]}. With one seed each, settings within a few percent of each other are not really ranked.", "",
+                     f"| SIGReg weight | highest learning rate | position on the check flights, {MAIN[kind]:g} s: typical recording (m) | all windows together (m) | lowest JEPA loss at update | JEPA loss at the end | prediction error | SIGReg | latent spread | target spread | variance missed | effective rank of 16 |", "| --- |" + " --- |" * 11]
             for i, r in enumerate(tried):
-                text.append(f"| {r['tried'][2]} | {r['tried'][0]:.3g} | {r['tried'][1]:g} | {r['error']:.4g}{' **(best)**' if i == top else ' (out: ' + r['out'] + ')' if r['out'] else ''} | {r['lowest']} | "
+                text.append(f"| {r['tried'][0]:.3g} | {r['tried'][1]:g} | {r['typical']:.4g}{' **(best)**' if i == top else ' (out: ' + r['out'] + ')' if r['out'] else ''} | {r['error']:.4g} | {r['lowest']} | "
                             + " | ".join(f"{v:.4g}" for v in (r["end"], r["seen"]["prediction"], r["seen"]["sigreg"], r["seen"]["spread"], r["seen"]["target_spread"], r["seen"]["missed"], r["seen"]["rank"])) + " |")
             text.append("")
         for (v, m), (_, info) in runs.items():
@@ -1715,11 +1779,9 @@ def report(out, prepared, queue):
                     text.append(f"**{m} ({v}), {stage}: {early} of {len(info['seeds'])} seeds kept weights from the first third of training**, where their check loss was lowest. Be careful with this row.")
             broken = sorted({info["seeds"][i] for curve in info["curves"].values() for c in curve for i in range(len(c[2])) if not (math.isfinite(c[1][i]) and math.isfinite(c[2][i]))})
             if broken:
-                text.append(f"**{m} ({v}): seeds {broken} stopped being finite during training; their last good check counts.**")
+                text.append(f"**{m} ({v}): seeds {broken} stopped being finite during training; the best check at which they still were counts.**")
         best = {m: best_setting(runs, m) for m in SETTINGS} if kind == "real" else {}
         for m, v in best.items():
-            if len(SETTINGS[m]) == 1:
-                continue
             done = [z for z in SETTINGS[m] if (z, m) in runs]
             text.append(f"Settings of {m}, position error on the check flights: " + (", ".join(f"{z} {runs[z, m][1]['check_error']:.4g} m" for z in done) or "none finished") + (f". Best: **{v}**." if v else ". Not all finished."))
         for name, w in data["sets"]["val"].items():
@@ -1735,33 +1797,37 @@ def report(out, prepared, queue):
                     q = torch.tensor([f(one[i][:, at(s)]) for one in e], dtype=torch.float64)
                     cells.append(f"{q.mean():.3g}" + (f" ± {q.std():.2g}" if len(q) > 1 and torch.isfinite(q).all() else ""))
                 text.append(f"| {v} | {m} | {len(e) if (v, m) in runs else ''} | " + " | ".join(cells) + f" | {int(torch.isinf(e[:, 0, :, at(marks[-1])]).sum())} of {e.shape[0] * e.shape[2]} |")
-            lines = []
+            lines, shown = [], set()
             for pair in CONTRASTS:
                 one, two = ((best.get(m), m) if v == BEST else (v, m) for v, m in pair)
-                if one not in runs or two not in runs or BEST in (pair[0][0], pair[1][0]) and kind != "real":
+                if one not in runs or two not in runs or BEST in (pair[0][0], pair[1][0]) and kind != "real" or (one, two) in shown:
                     continue
+                shown.add((one, two))
                 n = min(len(runs[one][0][name]), len(runs[two][0][name]))              # the same seeds of both
                 first, second = ([e[0][:, at(MAIN[kind])] for e in runs[z][0][name][:n]] for z in (one, two))
                 ratio, lo, hi = contrast(first, second, w["group"])
                 span = "no interval" if math.isnan(lo) else f"{lo:.3f} to {hi:.3f}"
                 label = lambda z: f"{z[1]} ({z[0]})"
-                lines.append(("- main question: " if pair == CONTRASTS[0] else "- ") + f"{label(one)} / {label(two)}: {ratio:.3f} ({span}); per seed " + ", ".join(f"{rmse(x) / max(rmse(y), 1e-12):.2f}" for x, y in zip(first, second)))
-                if pair == CONTRASTS[0]:
+                lines.append(("- main question: " if pair in QUESTIONS else "- ") + f"{label(one)} / {label(two)}: {ratio:.3f} ({span}); per seed " + ", ".join(f"{rmse(x) / max(rmse(y), 1e-12):.2f}" for x, y in zip(first, second)))
+                if pair in QUESTIONS:
+                    question, who = QUESTIONS[pair]
                     first_stage = runs[one][1]["curves"]["stage 1"]
                     cut_short = [s for i, s in enumerate(runs[one][1]["seeds"]) if kept_update(first_stage, i, last=True) != first_stage[-1][0]]
-                    answer = (f"**Is SkyJEPA better than Direct on real flights?** Position error {MAIN[kind]:g} s ahead, SkyJEPA ({one[0]}) / Direct ({two[0]}): {ratio:.3f} (95% interval: {span}). "
-                              + (f"Verdict: **{verdict(lo, hi)}** (first: SkyJEPA, second: Direct)." if n == 10 and not cut_short else f"No verdict: seeds {cut_short} did not reach the end of the first stage." if cut_short else f"No verdict: this needs 10 seeds, not {n}."))
-                    if picked:
-                        answer += f"\n\nSkyJEPA here: {picked}."
-                    answer += "\n\n**Not final.** We changed the plan on 23 December after seeing results on these same flights. One comparison on the locked test flights has to confirm it."
-                    answer += "\n\n**This does not test the paper's own claim.** The paper reports that SkyJEPA beats Predictive, and Reconstruction by 7%, in simulation. It does not compare with a network like Direct, and our rebuild cannot be checked against its code."
+                    answer = (f"**{question}** Position error {MAIN[kind]:g} s ahead, {who} / Direct ({two[0]}): {ratio:.3f} (95% interval: {span}). "
+                              + (f"Verdict: **{verdict(lo, hi)}** (first: {who}, second: Direct)." if n == 10 and cfg == PRESETS["full"] and not cut_short else f"No verdict: seeds {cut_short} did not reach the end of the first stage." if cut_short else f"No verdict: this needs 10 seeds and full training, not {n} seeds." if n != 10 else "No verdict: this was only a trial with short training."))
+                    answer += f" Setting: {picked[one[0]]}." if one[0] in picked else ""
                     if not math.isnan(lo):
                         (g1, g2), (s1, s2) = without_one(first, second, w["group"])
-                        answer += "\n\nThis is the geometric mean of the ratios of the seeds. The tables below average the errors themselves, so they can look a little different."
-                        answer += f"\n\nLeaving out any one recording gives {g1:.3f} to {g2:.3f}; leaving out any one seed gives {s1:.3f} to {s2:.3f}."
+                        answer += f" Leaving out any one recording gives {g1:.3f} to {g2:.3f}; leaving out any one seed gives {s1:.3f} to {s2:.3f}."
+                    answers[pair] = answer
             if lines:
-                text += ["", f"Position error {MAIN[kind]:g} s ahead, as a ratio with its 95% interval (below 1: the first model is better). Exploratory, except the main question:", *lines]
-    return "\n".join(["# Results on the validation flights", "", f"Version {VERSION}, code {CODE}. Errors are RMSE, mean ± standard deviation over seeds.", "", answer, *text]) + "\n"
+                text += ["", f"Position error {MAIN[kind]:g} s ahead, as a ratio with its 95% interval (below 1: the first model is better). Exploratory, except the main questions:", *lines]
+    head = [answers.get(pair, f"**{question}** No answer yet.") for pair, (question, _) in QUESTIONS.items()]
+    if answers:
+        head += ["**Not final.** We changed the plan on 23 December after seeing results on these same flights. One comparison for each question on the locked test flights has to confirm it.",
+                 "**This does not test the paper's own claim.** The paper reports a mean position error of 1.43 m for SkyJEPA, 1.53 m for Reconstruction and 8.80 m for Predictive. It does not compare with a network like Direct, and our rebuild cannot be checked against its code.",
+                 "The ratios are geometric means over the seeds. The tables below average the errors themselves, so they can look a little different."]
+    return "\n".join(["# Results on the validation flights", "", f"Version {VERSION}, code {CODE}. Errors are RMSE, except where a column says median: mean ± standard deviation over seeds.", "", "\n\n".join(head), *text]) + "\n"
 
 
 def speed_worker(job, device):
@@ -2002,7 +2068,7 @@ def restore(out, drive_dir):
         for name in names:
             source = os.path.join(root, name)
             target = os.path.join(out, os.path.relpath(source, drive_dir))
-            if name.endswith(".tmp") or os.path.exists(target) and not (name.endswith(".part") and progress(source) > progress(target)) and (sound(target) or not sound(source)):
+            if name.endswith(".tmp") or not sound(source) or os.path.exists(target) and sound(target) and not (name.endswith(".part") and progress(source) > progress(target)):
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copyfile(source, target + ".tmp")
@@ -2088,6 +2154,7 @@ def run_parallel(queue, prepared, out, code, work, n, gpu, own_gpu=False, attemp
 RUN = "full"           #@param ["quick", "full"]
 MAX_HOURS = 11         #@param {type:"number"}
 STOP_WHEN_DONE = True  #@param {type:"boolean"}
+TRAIN_MISSING = False  #@param {type:"boolean"}
 
 BEGAN = time.time()
 GPUS = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -2118,6 +2185,9 @@ old_runs = look_for(f"{EARLIER[0]}_{RUN}", PLACES, WORK)
 for folder in old_runs:
     bring_over(folder, OUT)
 print("The run of 22 December:", ", ".join(old_runs) or "not found")
+if RUN == "full" and not TRAIN_MISSING and not os.path.exists(f"{OUT}/real.pt"):
+    raise SystemExit("The earlier results were not found, so nothing was started. Check that earlier_results.zip was uploaded to the right place. "
+                     "To train its seven entries here as well, about 11 more hours on an A100, set TRAIN_MISSING to True.")
 backup = Backup(OUT, DRIVE, make_log(OUT), "/content/drive" if IN_COLAB else None)
 
 # The separate processes run the code cells above, exactly as you last ran them.
@@ -2156,10 +2226,13 @@ TRIAL = f"{WORK}/trial_{time.time_ns()}"
 os.makedirs(TRIAL)
 real, cfg = ready_file("real", PRESETS[RUN], f"{OUT}/real.pt", OUT), PRESETS[RUN]
 flights, _ = load_prepared(real, "cpu")
-kept = [q for q in KEPT if finished(*q, cfg, flights, OUT)]                  # read, checked and matched with these flights; what is damaged or missing is trained here
-TODO = QUEUE[:3] + [q for q in KEPT if q not in kept] + QUEUE[3:]
+kept = [q for q in KEPT if finished(*q, cfg, flights, OUT)]                  # read, checked and matched with these flights
+TODO = QUEUE[:4] + [q for q in KEPT if q not in kept] + QUEUE[4:]
 left = [q for q in TODO if not finished(*q, cfg, flights, OUT)]
 print(f"Kept from the run of 22 December: {len(kept)} of {len(KEPT)} entries. Still to do: {len(left)} of {len(TODO)}.")
+if RUN == "full" and len(kept) < len(KEPT) and not TRAIN_MISSING:
+    raise SystemExit(f"Missing or damaged: {[q[1:] for q in KEPT if q not in kept]}. Nothing was started. Upload earlier_results.zip again, and start without the output of this session. To train them here instead, set TRAIN_MISSING to True.")
+print("Same random numbers as on 22 December:", draws(flights["stats"][1.0]) == DRAWS)
 report(OUT, {"real": (real, cfg)}, TODO)                   # stops here if something in the folder does not belong to this run
 del flights
 tiny = {**PRESETS["quick"], **({k: PRESETS["full"][k] for k in ("batch", "seeds")} if GPU else {})}         # on a GPU, with the real batch size and all seeds
@@ -2181,15 +2254,23 @@ if RUN == "full":
         raise SystemExit("Copying to Google Drive does not work. Do not leave this running.")
     stop_at = BEGAN + 3600 * MAX_HOURS - (1800 if DRIVE else 600)            # time for the last copy
     print("\n" + "=" * 70 + f"\nREADY TO LEAVE. {len(left)} entries left; {len(kept)} of {len(KEPT)} kept from the run of 22 December."
-          f"\nRoughly {main:.1f} hours to the main question, {whole:.1f} hours for everything."
+          f"\nRoughly {main:.1f} hours to the two main answers, {whole:.1f} hours for everything. These are estimates from a short speed test."
           f"\nTraining stops {(stop_at - time.time()) / 3600:.1f} hours from now at the latest. Another session continues where it stopped."
-          + ("\nThe whole list will NOT fit in that time; the main question comes first." if whole > (stop_at - time.time()) / 3600 else "")
+          + ("\nThe main answers will NOT be ready in this session. Start another one after it." if main > (stop_at - time.time()) / 3600 else "\nThe main answers fit in this session, the rest does not." if whole > (stop_at - time.time()) / 3600 else "")
           + ("\nThe machine is released only when every result is in Drive." if DRIVE else "") + f"\nResults go to {DRIVE or OUT}\n" + "=" * 70, flush=True)
     try:
         failed, late = run_parallel(TODO, {"real": (real, cfg)}, OUT, CODE_FILE, WORK, max(1, GPUS), GPU, own_gpu=GPUS > 1, backup=backup, stop_at=stop_at)
         print("Failed:", failed or "none", "| not finished in time:", late or "none")
     except Exception as err:
         print(f"The launcher stopped: {type(err).__name__}: {err}")
+    try:                                                   # judged by reading every result again, not by what the list said
+        flights, _ = load_prepared(real, "cpu")
+        still = [q for q in TODO if not finished(*q, cfg, flights, OUT)]
+        with open(f"{OUT}/summary.md", "w", encoding="utf-8") as fh:
+            fh.write(report(OUT, {"real": (real, cfg)}, TODO))
+        print("COMPLETE: every entry is finished." if not still else f"NOT COMPLETE: {len(still)} of {len(TODO)} entries are still to do: {[q[1:] for q in still]}. Start another session.")
+    except Exception as err:
+        print(f"NOT COMPLETE: the results could not be read again: {type(err).__name__}: {err}")
     safe = False
     for attempt in range(6) if DRIVE else ():              # a short Drive fault must not decide
         if safe := backup.save(now=True):
@@ -2214,7 +2295,7 @@ if RUN == "full":
 # %% [markdown]
 # ## Reading the results
 #
-# `summary.md` in the results folder starts with the answer to the main question. The rest is exploratory.
+# `summary.md` in the results folder starts with the answers to the two main questions. The rest is exploratory.
 #
 # - **Look at the warnings first.** "Kept weights from the first third of training" means that most of a model's training was
 #   thrown away. SkyJEPA's `main` and `heavier weight` have this warning: that is the mistake described at the top.
@@ -2227,7 +2308,7 @@ if RUN == "full":
 # - **"No meaningful difference" and "not settled" are different answers.** The first means any gap is below 5%. The second
 #   means there is not enough evidence.
 # - **An interval covers the training seeds and the choice of recordings or vehicles.** It assumes that both are independent
-#   draws. In made-up studies of this size with ten seeds, it missed the truth 3 to 6% of the time, as a 95% interval
-#   should. Some real recordings repeat the same path, so the truth may be less certain than it looks.
+#   draws. In 400 made-up studies each with five and with ten seeds and 14 recordings, it contained the
+#   truth in 92 to 99% of them. It does not cover the choice of settings. Some real recordings repeat the same path, so the truth may be less certain than it looks.
 # - **Beating the physics rows says nothing about JEPA.** Only the comparisons with Direct, Reconstruction and the untrained
 #   control do.
