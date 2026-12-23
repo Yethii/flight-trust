@@ -1049,6 +1049,31 @@ def test_only_one_backup_writes_at_a_time_and_drive_is_checked_again(nb, tmp_pat
     assert not c.save(now=True)                                                              # Drive went away while copying
 
 
+def test_the_run_cells_never_reuse_the_name_of_a_function(nb):
+    import ast
+    ours = {k for k, v in nb.__dict__.items() if callable(v) and getattr(v, "__module__", None) in ("skyjepa_real", "builtins")}
+    assert {"whole", "finished", "report", "plan", "restore"} <= ours
+    for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")):
+        if kind == "run":
+            stored = {n.id for n in ast.walk(ast.parse(body)) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            assert not stored & ours
+
+
+@pytest.mark.parametrize("missing, failed, says", [(0, False, "COMPLETE: every entry is finished."), (2, False, "NOT COMPLETE: 2 of 14 entries are still to do"), (2, True, "Some of them FAILED. Send log.txt")])
+def test_the_last_words_tell_the_truth(nb, tmp_path, monkeypatch, capsys, missing, failed, says):
+    """The last cell without Google Drive. Which entries are there is made up; everything else is the cell itself."""
+    entries = nb.QUEUE + nb.KEPT
+    there, seen = set(entries) if not missing else set(entries[:-missing]), []
+    cell = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][2]
+    space = {**nb.__dict__, "RUN": "full", "GPU": False, "GPUS": 0, "DRIVE": None, "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": False, "KAGGLE": True, "real": "r",
+             "TODO": nb.QUEUE, "left": [q for q in nb.QUEUE if q not in there] or nb.QUEUE[:1], "kept": nb.KEPT, "cfg": nb.PRESETS["full"], "speed": lambda *a: (100.0, 0.5), "BEGAN": nb.time.time(), "backup": None,
+             "load_prepared": lambda *a: ({}, None), "whole": lambda q, *a: seen.append(q) or q in there, "report": lambda *a: "the report", "run_parallel": lambda *a, **k: ([nb.KEPT[-1]] if failed else [], [])}
+    exec(compile(cell, "last cell", "exec"), space)
+    out = capsys.readouterr().out
+    assert says in out and ("NOT COMPLETE" in out) == bool(missing) and ("FAILED" in out) == failed and seen == entries and "READY TO LEAVE" in out
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == "the report"
+
+
 @pytest.mark.parametrize("copied, flushed, connected", [(True, True, True), (False, True, True), (True, False, True), (True, True, False)])
 def test_the_machine_is_released_only_when_everything_is_in_drive(nb, tmp_path, monkeypatch, copied, flushed, connected):
     done, limits, colab = [], [], types.ModuleType("google.colab")
@@ -1154,7 +1179,7 @@ def test_the_search_decides_what_is_trained_next(nb, sim, tmp_path, monkeypatch)
     assert nb.whole(entry, TINY, data, out) and not nb.whole(("real", "no physics", nb.PREDICTIVE), TINY, data, out) and nb.set_aside_loose([entry], TINY, data, out) == []
     place = pathlib.Path(nb.entry_folder(out, *entry))
     first, probe = (nb.load_file(str(place / f"{name}.pt")) for name in ("stage_1", "probe"))
-    for spoiled in ({**probe, "params": {}}, {**probe, "params": {k: v[:1] for k, v in probe["params"].items()}}, {**probe, "curve": first["curve"]}):
+    for spoiled in ({k: v for k, v in probe.items() if k != "params"}, {**probe, "params": {}}, {**probe, "params": {k: v[:1] for k, v in probe["params"].items()}}, {**probe, "curve": first["curve"]}):
         nb.save_file(spoiled, str(place / "probe.pt"))
         assert done(nb.OURS, nb.SKY) and not nb.whole(entry, TINY, data, out)                 # right file, wrong or no weights in it
     before = done(nb.OURS, nb.SKY)[0]["as flown"]

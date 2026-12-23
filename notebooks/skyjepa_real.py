@@ -1604,7 +1604,7 @@ def weights_fit(folder, info):
         if not os.path.exists(path) or not sound(path):
             return False
         saved = load_file(path)
-        if json.dumps(saved["curve"]) != json.dumps(curve) or not saved["params"] or any(len(v) != len(info["seeds"]) for v in saved["params"].values()):
+        if json.dumps(saved["curve"]) != json.dumps(curve) or not saved.get("params") or any(len(v) != len(info["seeds"]) for v in saved["params"].values()):
             return False
     return True
 
@@ -1802,7 +1802,7 @@ def report(out, prepared, queue):
         best = {m: best_setting(runs, m) for m in SETTINGS} if kind == "real" else {}
         for m, v in best.items():
             done = [z for z in SETTINGS[m] if (z, m) in runs]
-            text.append(f"Settings of {m}, position error on the check flights: " + (", ".join(f"{z} {runs[z, m][1]['check_error']:.4g} m" for z in done) or "none finished") + (f". Best: **{v}**." if v else ". Not all finished."))
+            text.append(f"Settings of {m}, position error on the check flights, all windows together: " + (", ".join(f"{z} {runs[z, m][1]['check_error']:.4g} m" for z in done) or "none finished") + (f". Best: **{v}**." if v else ". Not all finished."))
         for name, w in data["sets"]["val"].items():
             marks = [s for s in MARKS if at(s) < w["X"].shape[1] - H]
             text += ["", f"**{name}**, {len(w['X'])} windows from {len(w['group'].unique())} " + ("vehicles" if kind == "simulated" else "recordings"), "",
@@ -2270,14 +2270,14 @@ if RUN == "full":
     print(f"{RATE:.1f} updates per second" + ("" if memory is None else f", {memory:.0%} of GPU memory"))
     hours = {q: max(0, updates(q[2], cfg) - already(entry_folder(OUT, *q))) / RATE / 3600 for q in left}
     ends = plan(left, hours, max(1, GPUS))
-    main, whole = max([ends[q] for q in ends if q in QUEUE[:2] + MAIN_ENTRIES], default=0), max(ends.values(), default=0)
+    main_hours, all_hours = max([ends[q] for q in ends if q in QUEUE[:2] + MAIN_ENTRIES], default=0), max(ends.values(), default=0)
     if DRIVE and not backup.save(now=True):
         raise SystemExit("Copying to Google Drive does not work. Do not leave this running.")
     stop_at = BEGAN + 3600 * MAX_HOURS - (1800 if DRIVE else 600)            # time for the last copy
     print("\n" + "=" * 70 + f"\nREADY TO LEAVE. {len(left)} entries left; {len(kept)} of {len(KEPT)} kept from the run of 22 December."
-          f"\nRoughly {main:.1f} hours to the two main answers, {whole:.1f} hours for everything. These are estimates from a short speed test."
+          f"\nRoughly {main_hours:.1f} hours to the two main answers, {all_hours:.1f} hours for everything. These are estimates from a short speed test."
           f"\nTraining stops {(stop_at - time.time()) / 3600:.1f} hours from now at the latest. Another session continues where it stopped."
-          + ("\nThe main answers will NOT be ready in this session. Start another one after it." if main > (stop_at - time.time()) / 3600 else "\nThe main answers fit in this session, the rest does not." if whole > (stop_at - time.time()) / 3600 else "")
+          + ("\nThe main answers will NOT be ready in this session. Start another one after it." if main_hours > (stop_at - time.time()) / 3600 else "\nThe main answers fit in this session, the rest does not." if all_hours > (stop_at - time.time()) / 3600 else "")
           + ("\nThe machine is released only when every result is in Drive." if DRIVE else "") + f"\nResults go to {DRIVE or OUT}\n" + "=" * 70, flush=True)
     failed = []
     try:
