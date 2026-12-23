@@ -40,7 +40,7 @@
 #   finished version as input too, and save a new version.
 # - **Colab:** put the earlier results, as a folder or a zip file, into *My Drive/skyjepa_real*. Choose Runtime → Change runtime type → a GPU,
 #   then Runtime → Run all, and tick every box when Google Drive asks. Keep the tab open and the computer awake. If Colab
-#   disconnects, choose Run all again.
+#   disconnects, reconnect first. Choose Run all again only if the last cell is no longer running.
 # - **Anywhere else:** put the earlier results next to the notebook and run all cells.
 #
 # *The earlier results* are `earlier_results.zip`: the folder `real-6_full` of the run of 22 December, without its simulated flights.
@@ -80,8 +80,9 @@
 #   2. Is JEPA with our change, SIGReg on the encoded latents, better than Direct?
 # - **Who competes (\*):** `best of search, predicted latents` and `best of search, encoded latents`, each against Direct at the
 #   learning rate, 5e-3 or 2e-3, that did best on the *check* flights. Those flights are separate from the validation flights.
-#   Ten seeds each. The other SkyJEPA rows of 22 December are shown, but they do not compete. Direct's two rates are nearly
-#   equal, so the report also compares with each of them.
+#   Ten seeds each. The other SkyJEPA rows of 22 December are shown, but they do not compete. Direct's rate is
+#   chosen as planned on 22 December, by the error of all check windows together: 0.219 m for 5e-3 and 0.224 m for 2e-3. If every
+#   recording counts the same, 2e-3 is ahead by less than 1%. So the report also compares with each of them.
 # - **The search (\*):** one seed for each of eight settings for each question: SIGReg weights from 0.002 to 5.12 and two
 #   highest learning rates. One uses the paper's coefficient without our batch factor. The setting with the lowest error on the check flights, where
 #   every recording counts the same, is trained again with ten new seeds. One seed cannot rank settings that are close, and seven
@@ -1556,12 +1557,13 @@ def read_entry(folder, who, seeds, data):
 
 
 def setting_of(kind, variant, model, cfg, data, out):
-    """The settings of an entry that differ from train_model's defaults, or None if they need the search and it is not finished."""
+    """The settings of an entry that differ from train_model's defaults, or None if they need a search that is not finished or found nothing."""
     if (variant, model) not in NEEDS_SEARCH:
         return VARIANTS[variant]
     names, keys = NEEDS_SEARCH[variant, model]
     rows = search_rows(kind, cfg, data, out, names)
-    return {**VARIANTS[variant], **{k: v for k, v in zip(("lam", "peak", "on"), rows[winner(rows)]["tried"]) if k in keys}} if rows else None
+    top = winner(rows) if rows else None
+    return None if top is None else {**VARIANTS[variant], **{k: v for k, v in zip(("lam", "peak", "on"), rows[top]["tried"]) if k in keys}}
 
 
 def search_rows(kind, cfg, data, out, names=SEARCHES):
@@ -1580,11 +1582,9 @@ def search_rows(kind, cfg, data, out, names=SEARCHES):
 
 def winner(rows):
     """The place of the best setting: the lowest position error on the check flights, where every recording counts the same, among
-    the copies that trained to the end. The validation flights play no part."""
+    the copies that trained to the end, or None if there is none. The validation flights play no part."""
     fit = [i for i, row in enumerate(rows) if not row["out"]]
-    if not fit:
-        raise RuntimeError("no setting of the search trained to the end")
-    return min(fit, key=lambda i: rows[i]["typical"])
+    return min(fit, key=lambda i: rows[i]["typical"]) if fit else None
 
 
 def finished(kind, variant, model, cfg, data, out):
@@ -1597,11 +1597,14 @@ def finished(kind, variant, model, cfg, data, out):
 
 
 def weights_fit(folder, info):
-    """Whether the trained weights behind a result are there, undamaged, and from the same training as the result. Without them a
-    result cannot be confirmed on the test flights."""
+    """Whether the trained weights of every seed behind a result are there, undamaged, and from the same training as the result.
+    Without them a result cannot be confirmed on the test flights."""
     for stage, curve in info["curves"].items():
         path = f"{folder}/{re.sub('[^a-z0-9]+', '_', stage)}.pt"
-        if not os.path.exists(path) or not sound(path) or json.dumps(load_file(path)["curve"]) != json.dumps(curve):
+        if not os.path.exists(path) or not sound(path):
+            return False
+        saved = load_file(path)
+        if json.dumps(saved["curve"]) != json.dumps(curve) or not saved["params"] or any(len(v) != len(info["seeds"]) for v in saved["params"].values()):
             return False
     return True
 
@@ -1613,7 +1616,7 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
         return
     folder, seeds, setting = entry_folder(out, kind, variant, model), seeds_of(kind, variant, cfg), setting_of(kind, variant, model, cfg, data, out)
     if setting is None:
-        raise RuntimeError("this entry needs the result of the search, which is not finished")
+        raise RuntimeError("this entry needs the result of the search, which is not finished or found no setting that trains to the end")
     copies = [f"weight {lam:.3g}, rate {peak:g}" for lam, peak, _ in HALF[variant]] if variant in SEARCHES else [f"seed {s}" for s in seeds]
     os.makedirs(folder, exist_ok=True)
     log(f"{kind}, {variant}, {model}: start, {len(seeds)} {'settings' if variant in SEARCHES else 'seeds'} at once" + (f"; from the search: {({k: setting[k] for k in NEEDS_SEARCH[variant, model][1]})}" if (variant, model) in NEEDS_SEARCH else ""))
@@ -1674,7 +1677,7 @@ def already(folder):
     """How many updates of an unfinished entry are saved in its folder."""
     done = {}
     for name in os.listdir(folder) if os.path.isdir(folder) else ():
-        if name.endswith((".pt", ".pt.part")) and name != "result.pt":
+        if name.endswith((".pt", ".pt.part")) and not name.startswith("result"):
             stage = name.split(".")[0]
             done[stage] = max(done.get(stage, 0), progress(f"{folder}/{name}"))
     return sum(done.values())
@@ -1725,11 +1728,27 @@ def bring_over(old, out):
         return
     for q in KEPT:
         rel = os.path.relpath(entry_folder(out, *q), out).replace(os.sep, "/")
-        if not take(f"{rel}/result.pt") or not os.path.exists(f"{old}/{rel}/result.pt") or load_file(f"{out}/{rel}/result.pt")["info"] != load_file(f"{old}/{rel}/result.pt")["info"]:
+        if not take(f"{rel}/result.pt") or not os.path.exists(f"{old}/{rel}/result.pt") or not sound(f"{old}/{rel}/result.pt") or load_file(f"{out}/{rel}/result.pt")["info"] != load_file(f"{old}/{rel}/result.pt")["info"]:
             continue
         for name in sorted(os.listdir(f"{old}/{rel}")) if os.path.isdir(f"{old}/{rel}") else ():
             if name.endswith((".pt", ".json", ".txt")):
                 take(f"{rel}/{name}")
+
+
+def whole(entry, cfg, data, out):
+    """Whether an entry is finished and its trained weights are there."""
+    found = finished(*entry, cfg, data, out)
+    return bool(found) and weights_fit(entry_folder(out, *entry), found[1])
+
+
+def set_aside_loose(entries, cfg, data, out):
+    """Put results without their trained weights out of the way, so that they are trained again from what is left of them. Returns
+    these entries."""
+    loose = [q for q in entries if finished(*q, cfg, data, out) and not whole(q, cfg, data, out)]
+    for q in loose:
+        folder = entry_folder(out, *q)
+        os.replace(f"{folder}/result.pt", f"{folder}/result_without_weights.pt")
+    return loose
 
 
 def kept_early(curve):
@@ -1762,7 +1781,7 @@ def report(out, prepared, queue):
             if not (tried := search_rows(kind, cfg, data, out, (name,))):
                 continue
             top, on = winner(tried), HALF[name][0][2]
-            picked[entry] = f"weight {tried[top]['tried'][0]:.3g}, rate {tried[top]['tried'][1]:g}, SIGReg on the {on} latents"
+            picked[entry] = "none, because no setting trained to the end" if top is None else f"weight {tried[top]['tried'][0]:.3g}, rate {tried[top]['tried'][1]:g}, SIGReg on the {on} latents"
             text += ["", f"**The search with SIGReg on the {on} latents** ({'as in the paper' if on == 'predicted' else 'our change'}): one seed for each setting, judged on the check flights, where every recording counts the same. Best: {picked[entry]}. With one seed each, settings within a few percent of each other are not really ranked.", "",
                      f"| SIGReg weight | highest learning rate | position on the check flights, {MAIN[kind]:g} s: typical recording (m) | all windows together (m) | lowest JEPA loss at update | JEPA loss at the end | prediction error | SIGReg | latent spread | target spread | variance missed | effective rank of 16 |", "| --- |" + " --- |" * 11]
             for i, r in enumerate(tried):
@@ -2133,7 +2152,7 @@ def run_parallel(queue, prepared, out, code, work, n, gpu, own_gpu=False, attemp
                 if memory and n > 1 and not own_gpu:
                     n -= 1
                     log(f"continuing with {n} at a time, to save memory")
-                if k < attempts and not any(w in reason for w in ("not finite", "other code", "KeyError", "needs the result", "no setting of the search")):
+                if k < attempts and not any(w in reason for w in ("not finite", "other code", "KeyError", "needs the result")):
                     waiting.insert(0, (kind, v, m, k + 1, time.time() + pause[min(k, len(pause)) - 1]))
                 else:
                     failed.append((kind, v, m))
@@ -2226,9 +2245,11 @@ TRIAL = f"{WORK}/trial_{time.time_ns()}"
 os.makedirs(TRIAL)
 real, cfg = ready_file("real", PRESETS[RUN], f"{OUT}/real.pt", OUT), PRESETS[RUN]
 flights, _ = load_prepared(real, "cpu")
-kept = [q for q in KEPT if finished(*q, cfg, flights, OUT)]                  # read, checked and matched with these flights
+if loose := set_aside_loose(QUEUE + KEPT, cfg, flights, OUT):
+    print("Results without their trained weights, to be done again:", [q[1:] for q in loose])
+kept = [q for q in KEPT if whole(q, cfg, flights, OUT)]                      # read, checked and matched with these flights
 TODO = QUEUE[:4] + [q for q in KEPT if q not in kept] + QUEUE[4:]
-left = [q for q in TODO if not finished(*q, cfg, flights, OUT)]
+left = [q for q in TODO if not whole(q, cfg, flights, OUT)]
 print(f"Kept from the run of 22 December: {len(kept)} of {len(KEPT)} entries. Still to do: {len(left)} of {len(TODO)}.")
 if RUN == "full" and len(kept) < len(KEPT) and not TRAIN_MISSING:
     raise SystemExit(f"Missing or damaged: {[q[1:] for q in KEPT if q not in kept]}. Nothing was started. Upload earlier_results.zip again, and start without the output of this session. To train them here instead, set TRAIN_MISSING to True.")
@@ -2258,6 +2279,7 @@ if RUN == "full":
           f"\nTraining stops {(stop_at - time.time()) / 3600:.1f} hours from now at the latest. Another session continues where it stopped."
           + ("\nThe main answers will NOT be ready in this session. Start another one after it." if main > (stop_at - time.time()) / 3600 else "\nThe main answers fit in this session, the rest does not." if whole > (stop_at - time.time()) / 3600 else "")
           + ("\nThe machine is released only when every result is in Drive." if DRIVE else "") + f"\nResults go to {DRIVE or OUT}\n" + "=" * 70, flush=True)
+    failed = []
     try:
         failed, late = run_parallel(TODO, {"real": (real, cfg)}, OUT, CODE_FILE, WORK, max(1, GPUS), GPU, own_gpu=GPUS > 1, backup=backup, stop_at=stop_at)
         print("Failed:", failed or "none", "| not finished in time:", late or "none")
@@ -2265,10 +2287,10 @@ if RUN == "full":
         print(f"The launcher stopped: {type(err).__name__}: {err}")
     try:                                                   # judged by reading every result again, not by what the list said
         flights, _ = load_prepared(real, "cpu")
-        still = [q for q in TODO if not finished(*q, cfg, flights, OUT)]
+        still = [q for q in QUEUE + KEPT if not whole(q, cfg, flights, OUT)]
         with open(f"{OUT}/summary.md", "w", encoding="utf-8") as fh:
             fh.write(report(OUT, {"real": (real, cfg)}, TODO))
-        print("COMPLETE: every entry is finished." if not still else f"NOT COMPLETE: {len(still)} of {len(TODO)} entries are still to do: {[q[1:] for q in still]}. Start another session.")
+        print("COMPLETE: every entry is finished." if not still else f"NOT COMPLETE: {len(still)} of {len(QUEUE + KEPT)} entries are still to do: {[q[1:] for q in still]}. " + ("Some of them FAILED. Send log.txt before you start another session." if failed else "Start another session."))
     except Exception as err:
         print(f"NOT COMPLETE: the results could not be read again: {type(err).__name__}: {err}")
     safe = False
@@ -2277,7 +2299,7 @@ if RUN == "full":
             break
         if attempt < 5:
             time.sleep(300)
-    print(f"Every result compared with its copy in Drive: {safe}" if DRIVE else f"All results are in {OUT}")
+    print(f"Every result compared with its copy in Drive: {safe}" if DRIVE else f"The results so far are in {OUT}")
     if STOP_WHEN_DONE and IN_COLAB:
         try:
             safe = safe and backup.connected()

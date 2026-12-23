@@ -904,6 +904,10 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path, monkeypatch):
         undo()
     search(1, 9, broken=(1, 9, 12))
     text = nb.report(str(out), {"real": (file, cfg)}, nb.QUEUE[:2])
+    search(1, 9, broken=(0, 4, 12))
+    monkeypatch.setitem(nb.__dict__, "winner", lambda rows, real=nb.winner: None if rows[0]["tried"][2] == "encoded" else real(rows))
+    half = nb.report(str(out), {"real": (file, cfg)}, nb.QUEUE[:2])
+    assert "Best: none, because no setting trained to the end." in half and "Best: weight 0.002, rate 0.005, SIGReg on the predicted latents." in half      # one half that broke does not hide the other
     assert "Best: weight 9.77e-06, rate 0.005, SIGReg on the predicted latents." in text and "Best: weight 0.002, rate 0.005, SIGReg on the encoded latents." in text
 
 
@@ -1145,8 +1149,24 @@ def test_the_search_decides_what_is_trained_next(nb, sim, tmp_path, monkeypatch)
     run(nb.FOUND, nb.SKY)
     assert said == ["real, best of search, predicted latents, SkyJEPA: already done"]
     assert nb.winner([{**r, "out": "it broke" if i == best else ""} for i, r in enumerate(rows)]) != best
-    with pytest.raises(RuntimeError, match="no setting"):
-        nb.winner([{**r, "out": "it broke"} for r in rows])
+    assert nb.winner([{**r, "out": "it broke"} for r in rows]) is None
+    entry = ("real", nb.OURS, nb.SKY)
+    assert nb.whole(entry, TINY, data, out) and not nb.whole(("real", "no physics", nb.PREDICTIVE), TINY, data, out) and nb.set_aside_loose([entry], TINY, data, out) == []
+    place = pathlib.Path(nb.entry_folder(out, *entry))
+    first, probe = (nb.load_file(str(place / f"{name}.pt")) for name in ("stage_1", "probe"))
+    for spoiled in ({**probe, "params": {}}, {**probe, "params": {k: v[:1] for k, v in probe["params"].items()}}, {**probe, "curve": first["curve"]}):
+        nb.save_file(spoiled, str(place / "probe.pt"))
+        assert done(nb.OURS, nb.SKY) and not nb.whole(entry, TINY, data, out)                 # right file, wrong or no weights in it
+    before = done(nb.OURS, nb.SKY)[0]["as flown"]
+    (place / "probe.pt").unlink()
+    assert nb.set_aside_loose([entry, ("real", nb.SEARCHES[1], nb.SKY)], TINY, data, out) == [entry] and not done(nb.OURS, nb.SKY)
+    said.clear()
+    run(nb.OURS, nb.SKY)                                                                      # trained again, from the first stage that is left
+    assert nb.whole(entry, TINY, data, out) and torch.equal(done(nb.OURS, nb.SKY)[0]["as flown"], before) and any("stage 1: continues from update 6/6" in line for line in said)
+    monkeypatch.setitem(nb.__dict__, "winner", lambda rows: None)                             # nothing in the search trained to the end: no error
+    assert nb.setting_of("real", nb.FOUND, nb.SKY, TINY, data, out) is None and done(nb.FOUND, nb.SKY) is None
+    with pytest.raises(RuntimeError, match="needs the result"):
+        run(nb.FOUND, nb.SKY)
 
 
 def test_the_parts_of_the_jepa_loss(nb, sim):
@@ -1243,6 +1263,7 @@ def test_results_of_the_earlier_run_are_brought_over(nb, tmp_path):
     place(out, nb.KEPT[0], "stage_1.pt").unlink()
     place(out, nb.KEPT[3], "stage_1.pt").unlink()
     place(out, nb.KEPT[1]).write_bytes(b"torn")
+    place(old, nb.KEPT[4]).write_bytes(b"torn")                                              # a torn original does not stop the rest
     nb.bring_over(str(old), str(out))
     assert nb.load_file(str(place(out, nb.KEPT[0])))["info"] == "mine" and nb.load_file(str(place(out, nb.KEPT[1])))["info"] == list(nb.KEPT[1])      # a sound file stays, a damaged one is repaired
     assert not place(out, nb.KEPT[0], "stage_1.pt").exists() and place(out, nb.KEPT[3], "stage_1.pt").exists()      # weights only join the result they belong to
