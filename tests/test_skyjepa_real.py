@@ -1,8 +1,11 @@
 """Tests for notebooks/skyjepa_real.py: the definition cells only, on the CPU. The experiment cells never run here."""
+import hashlib
 import importlib.util
 import json
 import math
+import os
 import pathlib
+import shutil
 import threading
 import types
 import zipfile
@@ -458,9 +461,21 @@ def test_the_earlier_run_is_recognised(nb):
     assert not {of(v, m, None) for _, v, m in nb.KEPT} & set(was.values())
 
 
-def test_random_numbers_are_those_of_the_earlier_run(nb, sim):
-    """Computed with the torch version of 22 December (2.14.1). If this fails, seeds of the two runs are no longer paired, and the report says so."""
-    assert nb.draws(sim["stats"][1.0]) == nb.DRAWS == nb.draws({k: v + 1 for k, v in sim["stats"][1.0].items()})
+def linux_uniform(self, low=0.0, high=1.0, generator=None, plain=torch.Tensor.uniform_):
+    """uniform_ as torch computes it on Linux: low + x * range, rounded once. On Windows it is rounded twice."""
+    x, low, high = plain(torch.empty_like(self), 0.0, 1.0), *torch.tensor([low, high])
+    with torch.no_grad():
+        return self.copy_((x.detach().double() * (high - low).double() + low.double()).float())
+
+
+def test_random_numbers_are_those_of_the_earlier_run(nb, sim, monkeypatch):
+    """The first value of DRAWS belongs to weights that reproduce the recipe hashes which Colab saved on 22 December, for six of its
+    entries. If this fails, seeds of the two runs are no longer paired, and the report says so."""
+    assert nb.draws(sim["stats"][1.0]) in nb.DRAWS and nb.draws({k: v + 1 for k, v in sim["stats"][1.0].items()}) in nb.DRAWS
+    monkeypatch.setattr(torch.Tensor, "uniform_", linux_uniform)
+    assert nb.draws(sim["stats"][1.0]) == nb.DRAWS[0]
+    monkeypatch.setattr(torch.Tensor, "uniform_", lambda self, *a, **k: self.fill_(0.1))
+    assert nb.draws(sim["stats"][1.0]) not in nb.DRAWS
 
 
 def plain_training(nb, sim, kind, seed, steps, first, lam=0.32, step=1e-3):
@@ -877,6 +892,8 @@ def test_the_report_averages_the_right_runs(nb, sim, tmp_path, monkeypatch):
     monkeypatch.setitem(nb.__dict__, "EARLIER", (nb.EARLIER[0], nb.CODE))
     monkeypatch.setitem(nb.__dict__, "finished", lambda *a, real=nb.finished, **k: real(*a, **k) if a[1] in (nb.FOUND, nb.SEARCHES[0]) else None)
     assert "other random numbers" in report()
+    monkeypatch.setitem(nb.__dict__, "DRAWS", ("other", nb.draws(data["stats"][1.0])))
+    assert "other random numbers" not in report()                                            # either of the two known values will do
     monkeypatch.undo()
     monkeypatch.setitem(nb.PRESETS, "full", cfg)
     answer = lambda: next(line for line in report().splitlines() if line.startswith("**1. "))
@@ -1007,9 +1024,12 @@ def test_restore_prefers_the_save_that_is_further_along_or_undamaged(nb, tmp_pat
         nb.save_file({"done": a}, str(folder / "a.pt.part"))
         nb.save_file({"done": b}, str(folder / "b.pt.part"))
         nb.save_file({"done": b}, str(folder / "c.pt"))
+        nb.save_file({"done": b, "recipe": "x"}, str(folder / "same.pt.part"))
+        nb.save_file({"done": 1000 - b, "recipe": folder.name}, str(folder / "other.pt.part"))        # further along in Drive, but of another recipe
+    nb.save_file({"done": 400, "recipe": "x"}, str(drive / "same.pt.part"))
     (out / "c.pt").write_bytes(b"damaged")
-    assert nb.restore(str(out), str(drive)) == 2
-    assert [nb.progress(str(out / n)) for n in ("a.pt.part", "b.pt.part", "c.pt")] == [200, 300, 50]
+    assert nb.restore(str(out), str(drive)) == 3
+    assert [nb.progress(str(out / n)) for n in ("a.pt.part", "b.pt.part", "c.pt", "same.pt.part", "other.pt.part")] == [200, 300, 50, 400, 700]
     real_open = open
     monkeypatch.setattr(nb.time, "sleep", lambda s: None)
     nb.save_file({"done": 900}, str(drive / "a.pt.part"))
@@ -1020,6 +1040,24 @@ def test_restore_prefers_the_save_that_is_further_along_or_undamaged(nb, tmp_pat
     monkeypatch.setattr(nb.os, "scandir", lambda p: (_ for _ in ()).throw(PermissionError("no")))
     with pytest.raises(PermissionError):
         nb.restore(str(out), str(drive))                                                     # an unreadable Drive is not an empty one
+
+
+def test_a_refused_or_outdated_partial_save_never_comes_back(nb, tmp_path):
+    """Three sessions with the old zip file still there: what training refused, or has finished since, must not replace newer work."""
+    out, drive, zipped, done = tmp_path / "out", tmp_path / "drive", tmp_path / "zipped", lambda folder, name: nb.progress(str(folder / name))
+    for folder in (drive, zipped):
+        folder.mkdir()
+    for name in ("refused.pt.part", "finished.pt.part"):
+        nb.save_file({"done": 7, "recipe": "x"}, str(zipped / name))
+    (drive / "refused.pt.part.unusable").write_bytes((zipped / "refused.pt.part").read_bytes())
+    nb.save_file({"done": 3, "recipe": "x"}, str(drive / "refused.pt.part"))                   # healthy, and not as far
+    nb.save_file({"done": 9, "recipe": "x"}, str(drive / "finished.pt"))
+    for session in range(3):
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        assert [nb.restore(str(out), str(folder)) for folder in (drive, zipped)] == [3, 0]
+        assert done(out, "refused.pt.part") == 3 and done(out, "finished.pt") == 9 and not (out / "finished.pt.part").exists()
+        assert nb.Backup(str(out), str(drive)).save(now=True) and done(drive, "refused.pt.part") == 3
 
 
 def test_only_one_backup_writes_at_a_time_and_drive_is_checked_again(nb, tmp_path, monkeypatch):
@@ -1065,7 +1103,7 @@ def test_the_last_words_tell_the_truth(nb, tmp_path, monkeypatch, capsys, missin
     entries = nb.QUEUE + nb.KEPT
     there, seen = set(entries) if not missing else set(entries[:-missing]), []
     cell = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][2]
-    space = {**nb.__dict__, "RUN": "full", "GPU": False, "GPUS": 0, "DRIVE": None, "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": False, "KAGGLE": True, "real": "r",
+    space = {**nb.__dict__, "CLEARED": True, "RUN": "full", "GPU": False, "GPUS": 0, "DRIVE": None, "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": False, "KAGGLE": True, "real": "r",
              "TODO": nb.QUEUE, "left": [q for q in nb.QUEUE if q not in there] or nb.QUEUE[:1], "kept": nb.KEPT, "cfg": nb.PRESETS["full"], "speed": lambda *a: (100.0, 0.5), "BEGAN": nb.time.time(), "backup": None,
              "load_prepared": lambda *a: ({}, None), "whole": lambda q, *a: seen.append(q) or q in there, "report": lambda *a: "the report", "run_parallel": lambda *a, **k: ([nb.KEPT[-1]] if failed else [], [])}
     exec(compile(cell, "last cell", "exec"), space)
@@ -1088,7 +1126,7 @@ def test_the_machine_is_released_only_when_everything_is_in_drive(nb, tmp_path, 
     answers = iter([True, False, copied] + [False] * 9)
     monkeypatch.setattr(nb.time, "sleep", lambda s: done.append("wait") if s == 300 else None)
     cell = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][2]
-    space = {**nb.__dict__, "RUN": "full", "GPU": False, "DRIVE": "d", "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": True, "real": "r",
+    space = {**nb.__dict__, "CLEARED": True, "RUN": "full", "GPU": False, "DRIVE": "d", "OUT": str(tmp_path), "WORK": "w", "CODE_FILE": "c", "MAX_HOURS": 1, "STOP_WHEN_DONE": True, "IN_COLAB": True, "real": "r",
              "TODO": nb.QUEUE, "left": nb.QUEUE, "kept": nb.KEPT, "cfg": nb.PRESETS["full"], "GPUS": 0, "speed": lambda *a: (100.0, 0.5), "backup": types.SimpleNamespace(save=lambda now: next(answers), connected=lambda: connected), "BEGAN": nb.time.time(), "KAGGLE": False,
              "drive": types.SimpleNamespace(flush_and_unmount=flush), "run_parallel": lambda *a, **k: done.append("run") or limits.append(k["stop_at"] - space["BEGAN"]) or ([], [])}
     exec(compile(cell, "last cell", "exec"), space)
@@ -1233,7 +1271,7 @@ def test_the_time_plan_follows_the_waiting_rules(nb):
     assert nb.plan([], {}, 2) == {} and not nb.blocked(found, [found, start]) and not nb.blocked(nb.KEPT[0], [a, b])
 
 
-def test_earlier_folders_are_found_also_in_zip_files(nb, tmp_path):
+def test_earlier_folders_are_found_also_in_zip_files(nb, tmp_path, capsys):
     place, work = tmp_path / "input", tmp_path / "work"
     write(place, {"data/one/real-6_full/real.pt": "1", "data/one/real-6_full/deep/real-6_full/x": "2", "other/notes.txt": "3"})
     with zipfile.ZipFile(place / "download.zip", "w") as z:
@@ -1242,11 +1280,172 @@ def test_earlier_folders_are_found_also_in_zip_files(nb, tmp_path):
         z.writestr("a.txt", "real-6_full")
     (place / "torn.zip").write_bytes((place / "download.zip").read_bytes()[:60] + b"x" * 30 + (place / "download.zip").read_bytes()[90:])
     found = nb.look_for("real-6_full", [(str(place), 6), (str(tmp_path / "nowhere"), 3)], str(work))
+    (place / "half.zip").write_bytes((place / "download.zip").read_bytes()[:-30])
+    nb.look_for("real-6_full", [(str(place), 0)], str(work))
+    assert "half.zip cannot be unpacked" in capsys.readouterr().out                           # an upload that broke off is not passed over in silence
+    (place / "half.zip").unlink()
     assert sorted(pathlib.Path(f, "real.pt").read_text() for f in found) == ["1", "4"] and len([f for f in found if "unpacked" in f]) == 1
     assert nb.look_for("real-6_full", [(str(place), 0)], str(work)) == [f for f in found if "unpacked" in f]        # not too deep
     with zipfile.ZipFile(place / "download.zip", "w") as z:
         z.writestr("real-6_full/real.pt", "newer")
     assert [pathlib.Path(f, "real.pt").read_text() for f in nb.look_for("real-6_full", [(str(place), 0)], str(work))] == ["newer"]      # not what was unpacked before
+
+
+@pytest.mark.parametrize("in_drive, in_zip, wins", [(None, 5197, 5197), (3379, 5197, 5197), (9000, 5197, 9000), (None, None, None)])
+def test_the_progress_can_move_to_another_account(nb, tmp_path, monkeypatch, capsys, in_drive, in_zip, wins):
+    """The first run cell in a pretended Colab: only paths and the GPU are replaced. The progress is a folder in this Drive, a zip file from another one, or both."""
+    base, saved = tmp_path / "content", "real/search_predicted_latents__SkyJEPA/stage_1.pt.part"
+    ours = base / "drive/MyDrive/skyjepa_real"
+    ours.mkdir(parents=True)
+
+    def progress_in(folder, done):
+        write(folder, {"log.txt": f"{done}"})
+        (folder / saved).parent.mkdir(parents=True)
+        nb.save_file(dict(done=done), str(folder / saved))
+        nb.save_file(dict(done=0), str(folder / "real.pt"))
+        nb.save_file(dict(done=0), str(folder / "real.pt.locked_test"))
+    if in_drive:
+        progress_in(ours / "real-7_full", in_drive)
+    if in_zip:
+        progress_in(tmp_path / "other/real-7_full", in_zip)
+        with zipfile.ZipFile(ours / "real-7_full-20261224T063200Z-1-001.zip", "w") as z:
+            for f in (tmp_path / "other").rglob("*"):
+                z.write(f, f.relative_to(tmp_path / "other"))
+    colab = types.ModuleType("google.colab")
+    colab.drive = types.SimpleNamespace(mount=lambda path: None)
+    for name, module in (("google.colab", colab), ("google", types.ModuleType("google"))):
+        monkeypatch.setitem(__import__("sys").modules, name, module)
+    for name, value in (("is_available", True), ("device_count", 1), ("get_device_name", "a GPU")):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, value=value: value)
+    monkeypatch.chdir(base)
+    kinds = [(kind, body) for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind != "markdown"]
+    cell = [body for kind, body in kinds if kind == "run"][0].replace("/content", base.as_posix())
+    space = {**nb.__dict__, "In": [body for kind, body in kinds if kind == "code"]}
+    monkeypatch.setattr(nb.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=9e9))
+    if wins is None:
+        with pytest.raises(SystemExit, match="nothing was started"):
+            exec(compile(cell, "first cell", "exec"), space)
+        return
+    exec(compile(cell, "first cell", "exec"), space)
+    out = capsys.readouterr().out
+    assert nb.progress(str(base / "skyjepa_real/real-7_full" / saved)) == wins and "already among these files" in out
+    assert f"{4 if not (in_drive and in_zip) else 5 if in_zip > in_drive else 4} files from an earlier session" in out
+    assert len(space["earlier"]) == (2 if in_zip else 1)                                   # the folder in Drive counts once
+
+
+@pytest.mark.parametrize("half, finished, new, accepts, says", [
+    (0, 0, False, True, "No progress of this run was found"), (0, 0, True, True, None), (0, 1, False, True, None), (5197, 0, False, True, None), (5197, 0, True, False, "does NOT continue"), (5197, 0, False, False, "does NOT continue")])
+def test_nothing_starts_unless_the_progress_is_really_used(nb, tmp_path, capsys, half, finished, new, accepts, says):
+    """The second run cell up to the self-check. What is there, and what training says about it, is made up."""
+    cell = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][1].split("tiny = {")[0]
+    (tmp_path / "real.pt").write_text("x")
+    there, first, asked = nb.KEPT + nb.QUEUE[:finished], nb.QUEUE[finished], []
+    space = {**nb.__dict__, "RUN": "full", "START_NEW": new, "TRAIN_MISSING": False, "GPU": False, "OUT": str(tmp_path), "WORK": str(tmp_path), "CODE_FILE": "c", "check_prepared": lambda *a: None, "set_aside_loose": lambda *a: [],
+             "load_prepared": lambda *a: ({"stats": {1.0: None}}, None), "whole": lambda q, *a: q in there, "draws": lambda stats: nb.DRAWS[0], "report": lambda *a: "", "already": lambda folder: half if folder == nb.entry_folder(str(tmp_path), *first) else 0,
+             "resumes": lambda q, *a: asked.append(q) or (accepts, "the reason")}
+    if says:
+        with pytest.raises(SystemExit, match=says) as stopped:
+            exec(compile(cell, "second cell", "exec"), space)
+        assert accepts or "the reason" in str(stopped.value)
+        space.update(speed=lambda *a: pytest.fail("the last cell went on"), backup=None)
+        last = [body for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind == "run"][2]
+        with pytest.raises(SystemExit, match="have not passed"):                             # also if someone runs the last cell anyway
+            exec(compile(last, "last cell", "exec"), space)
+    else:
+        exec(compile(cell, "second cell", "exec"), space)
+        assert ("5,197 of 34,000 updates done" in (out := capsys.readouterr().out)) == bool(half) == ("Yes, it continues." in out) and "windows: the same as on 22 December" in out
+    assert asked == ([first] if half else [])
+
+
+def test_an_interrupted_training_really_moves_to_another_account(nb, real_zip, tmp_path, monkeypatch, capsys):
+    """From one pretended Colab to the next, with the notebook's own first two cells (up to the self-check), its real worker and made-up
+    flights: training is cut off, its folder arrives as a zip file, is accepted, reaches the new Drive, and goes on from there."""
+    kinds = [(kind, body) for kind, body in build.cells(SOURCE.read_text(encoding="utf-8")) if kind != "markdown"]
+    parts, runs = [body for kind, body in kinds if kind == "code"], [body for kind, body in kinds if kind == "run"]
+    monkeypatch.setattr(nb, "CODE", nb.code_id("\n\n".join(parts)), raising=False)
+    monkeypatch.setitem(nb.__dict__, "REAL_SHA256", hashlib.sha256(pathlib.Path(real_zip).read_bytes()).hexdigest())
+    theirs, base, entry, train, said = tmp_path / "theirs/real-7_full", tmp_path / "content", nb.QUEUE[0], nb.train, []
+    theirs.mkdir(parents=True)
+    ours = base / "drive/MyDrive/skyjepa_real"
+    ours.mkdir(parents=True)
+    nb.prepare("real", TINY, str(theirs / "real.pt"), "cpu", real_zip, log=lambda line: None)
+    data, physics = nb.load_prepared(str(theirs / "real.pt"), "cpu")
+    with monkeypatch.context() as m:
+        def cut(line):
+            if "stage 1: update 4/6" in " ".join(line.split()):
+                raise KeyboardInterrupt
+        m.setitem(nb.__dict__, "train", lambda *a, **k: train(*a, **{**k, "save_every": 0}))
+        with pytest.raises(KeyboardInterrupt):
+            nb.run_one(*entry, data, physics, TINY, str(theirs), cut)
+    saved = pathlib.Path(nb.entry_folder("", *entry).lstrip("/")) / "stage_1.pt.part"
+    bytes_then = (theirs / saved).read_bytes()
+    assert nb.progress(str(theirs / saved)) == 3
+    shutil.make_archive(str(ours / "progress_so_far"), "zip", theirs.parent, "real-7_full")
+
+    colab = types.ModuleType("google.colab")
+    colab.drive = types.SimpleNamespace(mount=lambda path: None)
+    for name, module in (("google.colab", colab), ("google", types.ModuleType("google"))):
+        monkeypatch.setitem(__import__("sys").modules, name, module)
+    monkeypatch.setattr(nb.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=9e9))
+    first, second = runs[0], runs[1].split("tiny = {")[0]
+    for old, new in (('if RUN == "full" and not GPU:', "if False:"), ('"/content/drive" if IN_COLAB else None', "None"), ("/content", base.as_posix()), ("TRAIN_MISSING = False", "TRAIN_MISSING = True")):
+        assert old in first
+        first = first.replace(old, new)
+    monkeypatch.chdir(base)
+    for session in range(2):                                                                 # the second one without the zip file: only from the new Drive
+        space = {**nb.__dict__, "In": parts, "PRESETS": {**nb.PRESETS, "full": TINY}}
+        exec(compile(first, "first cell", "exec"), space)
+        exec(compile(second, "second cell", "exec"), space)
+        out = capsys.readouterr().out
+        assert "with 3 of 8 updates done" in out and "Yes, it continues." in out and (base / "skyjepa_real/real-7_full" / saved).read_bytes() == bytes_then
+        assert space["backup"].save(now=True) and (ours / "real-7_full" / saved).read_bytes() == bytes_then
+        if session == 0:
+            (ours / "progress_so_far.zip").unlink()
+            shutil.rmtree(base / "skyjepa_real")
+    nb.run_one(*entry, data, physics, TINY, str(base / "skyjepa_real/real-7_full"), said.append)
+    assert any("stage 1: continues from update 3/6" in line for line in said) and nb.finished(*entry, TINY, data, str(base / "skyjepa_real/real-7_full"))
+
+    broken = bytearray(bytes_then)                                                           # a later session whose only save is damaged in Drive must not start that part again in silence
+    broken[len(broken) // 2] ^= 1
+    (ours / "real-7_full" / saved).write_bytes(broken)
+    shutil.rmtree(base / "skyjepa_real")
+    with pytest.raises(SystemExit, match="damaged and there is no other copy.*stage_1.pt.part"):
+        exec(compile(first, "first cell", "exec"), {**nb.__dict__, "In": parts})
+
+
+def test_the_trial_asks_the_real_training_whether_it_accepts_the_saves(nb, ready, tmp_path, monkeypatch):
+    code, files, _ = ready
+    (file, cfg), out, work, entry = files["simulated"], tmp_path / "out", tmp_path / "work", ("simulated", "main", nb.SKY)
+    data, physics = nb.load_prepared(file, "cpu")
+    folder, train = pathlib.Path(nb.entry_folder(str(out), *entry)), nb.train
+    work.mkdir()
+    monkeypatch.setitem(nb.__dict__, "train", lambda *a, **k: train(*a, **{**k, "save_every": 0}))
+
+    def cut_at(text):
+        def log(line):
+            if text in " ".join(line.split()):
+                raise KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            nb.run_one(*entry, data, physics, cfg, str(out), log)
+
+    def ask():
+        before = {f: f.read_bytes() for f in out.rglob("*") if f.is_file()}
+        answer = nb.resumes(entry, file, cfg, str(out), code, str(work), False, limit=120)
+        assert {f: f.read_bytes() for f in out.rglob("*") if f.is_file()} == before       # a trial changes nothing
+        assert os.name == "nt" or not list(work.iterdir())                                    # Windows holds on to files of a stopped process
+        return answer
+    cut_at("stage 1: update 4/6")
+    fine, said = ask()
+    assert fine and "stage 1: continues from update 3/6" in said
+    cut_at("probe: update 2/2")
+    fine, said = ask()
+    assert fine and "stage 1: continues from update 6/6" in said and "probe: continues from update 1/2" in said and nb.already(str(folder)) == 7
+    part = str(folder / "probe.pt.part")
+    nb.save_file({**nb.load_file(part), "recipe": "another"}, part)
+    fine, said = ask()
+    assert not fine and "set aside" in said
+    fine, said = nb.resumes(entry, str(tmp_path / "missing.pt"), cfg, str(out), code, str(work), False, limit=120)        # it cannot even start
+    assert not fine and "Error" in said
 
 
 def test_saved_progress_counts(nb, tmp_path):

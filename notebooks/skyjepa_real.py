@@ -41,9 +41,13 @@
 # - **Colab:** put the earlier results, as a folder or a zip file, into *My Drive/skyjepa_real*. Choose Runtime → Change runtime type → a GPU,
 #   then Runtime → Run all, and tick every box when Google Drive asks. Keep the tab open and the computer awake. If Colab
 #   disconnects, reconnect first. Choose Run all again only if the last cell is no longer running.
+#   If no progress of this run is found, nothing starts. To start from the beginning, set `START_NEW` to True.
 # - **Anywhere else:** put the earlier results next to the notebook and run all cells.
 #
-# *The earlier results* are `earlier_results.zip`: the folder `real-6_full` of the run of 22 December, without its simulated flights.
+# *The earlier results* are one zip file, in one of two forms. The notebook recognises both, whatever the file is called:
+#
+# - `progress_so_far.zip`: the folder `real-7_full` of this run's last session. It holds everything, also the run of 22 December.
+# - `earlier_results.zip`: the folder `real-6_full` of the run of 22 December, without its simulated flights. For a new start.
 
 # %% [markdown]
 # ## What is compared
@@ -1653,7 +1657,7 @@ def run_one(kind, variant, model, data, physics, cfg, out, log):
 # Part 10 of 10: the list, the report, and running it
 QUEUE = [*(("real", name, SKY) for name in SEARCHES), ("real", FOUND, SKY), ("real", OURS, SKY), ("real", "starting point", START), ("real", "starting point", RESTART), ("real", "no physics", PREDICTIVE)]
 MAIN_ENTRIES = [("real", FOUND, SKY), ("real", OURS, SKY), *(("real", v, DIRECT) for v in SETTINGS[DIRECT])]
-DRAWS = "5ac03c22a17b307a"                             # the starting weights and batches of 22 December, see draws
+DRAWS = "273cb3f06374ae42", "517dbb8e2ac627a1"       # draws() on 22 December (Colab), and the same with the rounding of torch on Windows, which differs in the last digit
 
 
 def blocked(entry, unfinished):
@@ -1684,8 +1688,8 @@ def already(folder):
 
 
 def draws(stats):
-    """A hash of the starting weights and the first batches of the ten seeds. They come from torch's random numbers on the CPU."""
-    return fingerprint(*stacked(lambda: Probed(stats), range(10)).values(), *drawn(range(10), 0, 1_000_000, 64))
+    """A hash of the starting weights and the first training windows of the ten seeds. They come from torch's random numbers on the CPU."""
+    return fingerprint(*stacked(lambda: Probed(stats), range(10)).values(), drawn(range(10), 0, 1_000_000, 64)[0])
 
 
 def look_for(name, places, work):
@@ -1699,7 +1703,7 @@ def look_for(name, places, work):
                 found.append(entry.path)
             elif entry.is_dir() and depth > 0:
                 todo.append((entry.path, depth - 1, zips))
-            elif zips and entry.name.endswith(".zip") and zipfile.is_zipfile(entry.path):
+            elif zips and entry.name.endswith(".zip"):
                 try:
                     with zipfile.ZipFile(entry.path) as z:
                         if any(name in member.split("/")[:-1] for member in z.namelist()):
@@ -1772,7 +1776,7 @@ def report(out, prepared, queue):
         text += ["", f"## {kind.capitalize()} flights", "", f"Finished: {len(runs)} of {len(wanted)} entries." + (f" **Missing: {'; '.join(missing)}.**" if missing else "")]
         if loose := [f"{m} ({v})" for (v, m), (_, info) in runs.items() if not weights_fit(entry_folder(out, kind, v, m), info)]:
             text.append(f"**The trained weights of {', '.join(loose)} are missing or belong to another training.** These results cannot be confirmed on the test flights.")
-        if any(info["code"] == EARLIER[1] for _, info in runs.values()) and draws(data["stats"][1.0]) != DRAWS:
+        if any(info["code"] == EARLIER[1] for _, info in runs.values()) and draws(data["stats"][1.0]) not in DRAWS:
             text.append("**This machine draws other random numbers than the one of 22 December.** Equal seeds of the two runs do not share their starting weights and batches.")
         for name in SEARCHES:
             runs.pop((name, SKY), None)                    # its copies differ in their settings, so they are not averaged
@@ -2076,24 +2080,72 @@ class Backup:
             return False
 
 
-def restore(out, drive_dir):
+def further(source, target):
+    """Whether the partial save source is a later state of the same training as target. A save of another recipe is no progress,
+    however many updates it has: training would refuse it."""
+    return progress(source) > progress(target) and load_file(source).get("recipe") == load_file(target).get("recipe")
+
+
+def restore(out, drive_dir, damaged=None):
     """Bring back files that this machine lacks, that are damaged here but sound in Drive, or, for partial saves, that are
-    further along in Drive. Returns how many. Raises OSError if Drive cannot be read, rather than guess."""
+    further along in Drive. A partial save of a stage that is finished here, or one that training refused before, stays away.
+    Returns how many, and adds the files it could not use to the list damaged. Raises OSError if Drive cannot be read, rather than guess."""
     back = 0
+
+    def same(a, b):
+        if not os.path.exists(b):
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
 
     def fail(err):
         raise err
     for root, _, names in os.walk(drive_dir, onerror=fail):
-        for name in names:
+        for name in sorted(names):                         # a finished stage comes before its partial save
             source = os.path.join(root, name)
             target = os.path.join(out, os.path.relpath(source, drive_dir))
-            if name.endswith(".tmp") or not sound(source) or os.path.exists(target) and sound(target) and not (name.endswith(".part") and progress(source) > progress(target)):
+            if name.endswith(".part") and (os.path.exists(target[:-5]) and sound(target[:-5]) or any(same(source, f"{path}.unusable") for path in (source, target))):
+                continue
+            if not name.endswith(".tmp") and not sound(source):
+                if damaged is not None:
+                    damaged.append(target)
+                continue
+            if name.endswith(".tmp") or os.path.exists(target) and sound(target) and not (name.endswith(".part") and further(source, target)):
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copyfile(source, target + ".tmp")
             os.replace(target + ".tmp", target)
             back += 1
     return back
+
+
+def lost(damaged):
+    """Which of these files have nothing sound in their place: neither the file itself nor, for a partial save, its finished stage."""
+    there = lambda path: os.path.exists(path) and sound(path)
+    return sorted({path for path in damaged if not (there(path) or path.endswith(".part") and there(path[:-5]))})
+
+
+def resumes(entry, prepared, cfg, out, code, work, gpu, limit=600):
+    """(whether the training of a half-finished entry really continues from all its saves, what it said). Starts that training on a
+    copy of the results, and stops it as soon as it has read every save or refused one."""
+    folder, copy, text = entry_folder(out, *entry), f"{work}/resume_{time.time_ns()}", ""
+    stages = {name.split(".")[0] for name in os.listdir(folder) if name.endswith((".pt", ".pt.part")) and not name.startswith("result")}
+    shutil.copytree(f"{out}/{entry[0]}", f"{copy}/{entry[0]}")
+    p, end = launch(code, dict(do="run", gpu=gpu, kind=entry[0], variant=entry[1], model=entry[2], cfg=cfg, out=copy, prepared=prepared), f"{copy}/log"), time.time() + limit
+    accepted = lambda: text.count("continues from update") >= len(stages)
+    try:
+        ended = False
+        while not (ended or accepted() or "it was set aside" in text) and time.time() < end:
+            time.sleep(0.5)
+            ended = p.poll() is not None                   # asked before reading, so that the last words are read
+            with open(f"{copy}/log", errors="replace") as fh:
+                text = fh.read()
+    finally:
+        stop([p])
+        shutil.rmtree(copy, ignore_errors=True)
+    if not (ended or accepted() or "it was set aside" in text):
+        text += f"\nno answer within {limit / 60:.0f} minutes; this says nothing about the save"
+    return accepted() and "it was set aside" not in text, text
 
 
 def run_parallel(queue, prepared, out, code, work, n, gpu, own_gpu=False, attempts=3, every=600, stuck=1800, log=None, backup=None, stop_at=math.inf, pause=(60, 300)):
@@ -2174,8 +2226,9 @@ RUN = "full"           #@param ["quick", "full"]
 MAX_HOURS = 11         #@param {type:"number"}
 STOP_WHEN_DONE = True  #@param {type:"boolean"}
 TRAIN_MISSING = False  #@param {type:"boolean"}
+START_NEW = False      #@param {type:"boolean"}
 
-BEGAN = time.time()
+BEGAN, CLEARED = time.time(), False                         # True once the next cell has passed all its checks
 GPUS = torch.cuda.device_count() if torch.cuda.is_available() else 0
 GPU = GPUS > 0
 IN_COLAB, KAGGLE = "google.colab" in sys.modules, os.path.isdir("/kaggle/working")
@@ -2198,15 +2251,19 @@ os.makedirs(OUT, exist_ok=True)
 os.makedirs(WORK, exist_ok=True)
 print("Results:", DRIVE or OUT)
 PLACES = [("/content/drive/MyDrive/skyjepa_real", 1), ("/content", 0)] if IN_COLAB else [("/kaggle/input", 6)] if KAGGLE else [(os.path.dirname(OUT), 0), (os.getcwd(), 0)]
-earlier = [DRIVE] if DRIVE else look_for(NAME, PLACES, WORK) if KAGGLE else []
-print(sum(restore(OUT, folder) for folder in earlier), "files from an earlier session brought back")
+earlier = ([DRIVE] if DRIVE else []) + [f for f in look_for(NAME, PLACES, WORK) if os.path.normpath(f) not in (os.path.normpath(DRIVE or OUT), OUT)]      # also as a zip file, from someone else's Drive
+damaged = []
+print(sum(restore(OUT, folder, damaged) for folder in earlier), "files from an earlier session brought back")
 old_runs = look_for(f"{EARLIER[0]}_{RUN}", PLACES, WORK)
 for folder in old_runs:
     bring_over(folder, OUT)
-print("The run of 22 December:", ", ".join(old_runs) or "not found")
+print("The run of 22 December:", ", ".join(old_runs) or ("already among these files" if os.path.exists(f"{OUT}/real.pt") else "not found"))
 if RUN == "full" and not TRAIN_MISSING and not os.path.exists(f"{OUT}/real.pt"):
-    raise SystemExit("The earlier results were not found, so nothing was started. Check that earlier_results.zip was uploaded to the right place. "
+    raise SystemExit("The earlier results were not found, so nothing was started. Check that the zip file with them was uploaded completely, and to the right place. "
                      "To train its seven entries here as well, about 11 more hours on an A100, set TRAIN_MISSING to True.")
+if gone := lost(damaged):
+    raise SystemExit(f"These saves are damaged and there is no other copy: {[os.path.relpath(path, OUT) for path in gone]}. Nothing was started, so that you can decide: "
+                     "Google Drive keeps older versions of a file for some time (right-click it, Manage versions). If you delete the damaged file, that part is trained again.")
 backup = Backup(OUT, DRIVE, make_log(OUT), "/content/drive" if IN_COLAB else None)
 
 # The separate processes run the code cells above, exactly as you last ran them.
@@ -2241,7 +2298,7 @@ def ready_file(kind, cfg, path, out):
     check_prepared(path, kind, cfg)                        # stops here if the file is damaged or belongs to something else
     return path
 
-TRIAL = f"{WORK}/trial_{time.time_ns()}"
+TRIAL, CLEARED = f"{WORK}/trial_{time.time_ns()}", False
 os.makedirs(TRIAL)
 real, cfg = ready_file("real", PRESETS[RUN], f"{OUT}/real.pt", OUT), PRESETS[RUN]
 flights, _ = load_prepared(real, "cpu")
@@ -2252,8 +2309,18 @@ TODO = QUEUE[:4] + [q for q in KEPT if q not in kept] + QUEUE[4:]
 left = [q for q in TODO if not whole(q, cfg, flights, OUT)]
 print(f"Kept from the run of 22 December: {len(kept)} of {len(KEPT)} entries. Still to do: {len(left)} of {len(TODO)}.")
 if RUN == "full" and len(kept) < len(KEPT) and not TRAIN_MISSING:
-    raise SystemExit(f"Missing or damaged: {[q[1:] for q in KEPT if q not in kept]}. Nothing was started. Upload earlier_results.zip again, and start without the output of this session. To train them here instead, set TRAIN_MISSING to True.")
-print("Same random numbers as on 22 December:", draws(flights["stats"][1.0]) == DRAWS)
+    raise SystemExit(f"Missing or damaged: {[q[1:] for q in KEPT if q not in kept]}. Nothing was started. Upload the zip file again, and start without the output of this session. To train them here instead, set TRAIN_MISSING to True.")
+half = {q: n for q in left if (n := already(entry_folder(OUT, *q))) > 0}
+if RUN == "full" and not START_NEW and not half and all(q in left for q in QUEUE):
+    raise SystemExit("No progress of this run was found, so nothing was started. Check that progress_so_far.zip was uploaded completely, and to the right place. To start from the beginning instead, set START_NEW to True.")
+for q, n in half.items():                                  # before anything is copied to Drive
+    print(f"Found: {q[1]}, {q[2]}, with {n:,} of {updates(q[2], cfg):,} updates done. Testing whether its training continues from there ...", flush=True)
+    accepted, said = resumes(q, real, cfg, OUT, CODE_FILE, WORK, GPU)
+    if not accepted:
+        raise SystemExit(f"This training does NOT continue from its save, so nothing was started and nothing was changed in Drive. Send these lines:\n{said[-3000:]}")
+    print("Yes, it continues.")
+drew = draws(flights["stats"][1.0])
+print("Starting weights and first windows:", "the same as on 22 December" if drew == DRAWS[0] else "as on 22 December except for the last digit" if drew in DRAWS else "NOT those of 22 December")
 report(OUT, {"real": (real, cfg)}, TODO)                   # stops here if something in the folder does not belong to this run
 del flights
 tiny = {**PRESETS["quick"], **({k: PRESETS["full"][k] for k in ("batch", "seeds")} if GPU else {})}         # on a GPU, with the real batch size and all seeds
@@ -2261,9 +2328,12 @@ bad, late = run_parallel(TODO, {"real": (real, tiny)}, TRIAL, CODE_FILE, TRIAL, 
 if bad or late or "could not be written" in open(f"{TRIAL}/summary.md", encoding="utf-8").read():
     raise SystemExit(f"The self-check failed for {bad or late or 'the summary'}. Do not leave this running.")
 print("Self-check passed.")
+CLEARED = True
 
 # %% [run]
 if RUN == "full":
+    if not CLEARED:
+        raise SystemExit("The checks in the cell above have not passed, so nothing is started. Choose Runtime > Run all.")
     RATE, memory = speed(1, CODE_FILE, real, cfg, WORK, GPU)
     if not RATE:
         raise SystemExit(f"The speed test failed; its messages are in {WORK}. Do not leave this running.")
